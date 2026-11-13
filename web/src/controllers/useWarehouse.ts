@@ -1,0 +1,72 @@
+import { useEffect, useRef, useState } from 'react'
+import type { Entities, Kpis, Layout, Pos, UpdateEvent, WarehouseState } from '../models/types'
+import { setTickSeconds } from '../views/motion'
+
+export interface WarehouseData {
+  mode: string
+  layout: Layout
+  positions: Pos[]
+  entities: Entities
+  kpis: Kpis
+}
+
+export function useWarehouse(): { data: WarehouseData | null; connected: boolean; error: string | null } {
+  const [data, setData] = useState<WarehouseData | null>(null)
+  const [connected, setConnected] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const indexRef = useRef<Map<string, number>>(new Map())
+  const lastMsg = useRef(0)
+  const ema = useRef(0.25)
+
+  useEffect(() => {
+    let cancelled = false
+    let source: EventSource | null = null
+
+    async function start() {
+      try {
+        const res = await fetch('/api/state')
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const state: WarehouseState = await res.json()
+        if (cancelled) return
+        indexRef.current = new Map(state.positions.map((p, i) => [p.id, i]))
+        setData(state)
+        setError(null)
+
+        source = new EventSource('/api/stream')
+        source.onopen = () => setConnected(true)
+        source.onerror = () => setConnected(false)
+        source.addEventListener('update', (ev) => {
+          const upd: UpdateEvent = JSON.parse((ev as MessageEvent).data)
+          const now = performance.now() / 1000
+          if (lastMsg.current) {
+            ema.current = ema.current * 0.8 + (now - lastMsg.current) * 0.2
+            setTickSeconds(ema.current)
+          }
+          lastMsg.current = now
+          setData((prev) => {
+            if (!prev) return prev
+            let positions = prev.positions
+            if (upd.changed.length > 0) {
+              positions = prev.positions.slice()
+              for (const c of upd.changed) {
+                const i = indexRef.current.get(c.id)
+                if (i !== undefined) positions[i] = c
+              }
+            }
+            return { ...prev, positions, entities: upd.entities, kpis: upd.kpis }
+          })
+        })
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : 'Error de conexion con la API')
+      }
+    }
+
+    void start()
+    return () => {
+      cancelled = true
+      source?.close()
+    }
+  }, [])
+
+  return { data, connected, error }
+}

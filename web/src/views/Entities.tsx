@@ -1,0 +1,178 @@
+import { useMemo, useRef } from 'react'
+import { useFrame } from '@react-three/fiber'
+import { Tag } from './Tag'
+import * as THREE from 'three'
+import { RACK_Z0, SIDE_OFF, aisleX, bayZ } from '../models/geometry'
+import type { Dock, Layout, PalletItem, Playa } from '../models/types'
+import { PalletLoad } from './Vehicles'
+
+const WALL_H = 3.2
+export const BUF_SLOTS = 6
+export const BUF_PITCH = 1.3
+
+/** Pared de muelles con una puerta abierta por muelle. */
+export function Front({ layout }: { layout: Layout }) {
+  const { docks, playas } = layout
+  if (docks.length === 0) return null
+  const x0 = layout.building?.x0 ?? Math.min(...docks.map((d) => d.x)) - 5
+  const x1 = layout.building?.x1 ?? Math.max(...docks.map((d) => d.x)) + 5
+  const wallZ = docks[0].z
+  return (
+    <>
+      <mesh position={[(x0 + x1) / 2, WALL_H / 2, wallZ + 0.2]}>
+        <boxGeometry args={[x1 - x0, WALL_H, 0.4]} />
+        <meshStandardMaterial color="#1e293b" />
+      </mesh>
+      {docks.map((d) => (
+        <DockDoor key={d.id} dock={d} />
+      ))}
+      {playas.map((p) => (
+        <PlayaFloor key={p.id} playa={p} />
+      ))}
+    </>
+  )
+}
+
+function DockDoor({ dock }: { dock: Dock }) {
+  const color = dock.kind === 'descarga' ? '#a855f7' : '#2563eb'
+  return (
+    <group position={[dock.x, 0, dock.z - 0.05]}>
+      <mesh position={[0, 1.4, 0]}>
+        <planeGeometry args={[2.9, 2.8]} />
+        <meshBasicMaterial color="#020617" side={THREE.DoubleSide} />
+      </mesh>
+      <mesh position={[0, 3, -0.02]}>
+        <boxGeometry args={[3.3, 0.5, 0.1]} />
+        <meshStandardMaterial color="#f59e0b" />
+      </mesh>
+      <Tag position={[0, 3.8, 0]}>
+        <div className="tag dock" style={{ background: color, borderColor: color, color: '#fff' }}>
+          {dock.id} · {dock.kind === 'descarga' ? 'Descarga' : 'Carga'}
+        </div>
+      </Tag>
+    </group>
+  )
+}
+
+/** Playa delimitada de 33 huecos (11 x 3), con cada hueco marcado en el suelo. */
+function PlayaFloor({ playa }: { playa: Playa }) {
+  const color = playa.kind === 'recepcion' ? '#2563eb' : '#16a34a'
+  const slots = useMemo(() => {
+    const out: { x: number; z: number }[] = []
+    const cw = playa.w / playa.cols
+    const ch = playa.d / playa.rows
+    for (let r = 0; r < playa.rows; r++) for (let c = 0; c < playa.cols; c++) out.push({ x: (c + 0.5) * cw - playa.w / 2, z: (r + 0.5) * ch - playa.d / 2 })
+    return out
+  }, [playa])
+  const cw = playa.w / playa.cols
+  const ch = playa.d / playa.rows
+  return (
+    <group position={[playa.x + playa.w / 2, 0.02, playa.z + playa.d / 2]}>
+      <mesh rotation-x={-Math.PI / 2}>
+        <planeGeometry args={[playa.w, playa.d]} />
+        <meshBasicMaterial color={color} transparent opacity={0.14} />
+      </mesh>
+      <lineSegments rotation-x={-Math.PI / 2}>
+        <edgesGeometry args={[new THREE.PlaneGeometry(playa.w, playa.d)]} />
+        <lineBasicMaterial color={color} />
+      </lineSegments>
+      {slots.map((s, i) => (
+        <lineSegments key={i} position={[s.x, 0.005, s.z]} rotation-x={-Math.PI / 2}>
+          <edgesGeometry args={[new THREE.PlaneGeometry(cw * 0.88, Math.min(ch * 0.9, 1.25))]} />
+          <lineBasicMaterial color={color} transparent opacity={0.55} />
+        </lineSegments>
+      ))}
+      <Tag position={[0, 0.2, playa.d / 2 + 0.7]}>
+        <div className="tag" style={{ borderColor: color }}>{playa.name} · 33 palets</div>
+      </Tag>
+    </group>
+  )
+}
+
+/**
+ * Zonas delimitadas a la entrada de cada pasillo: entrada derecha (rojo, 6 palets), salida izquierda (verde, 6 palets)
+ * y el carril de la trilateral (naranja) dentro del pasillo.
+ */
+export function AisleZones({ layout }: { layout: Layout }) {
+  const { aisles, bays, buffers } = layout
+  const lastZ = bayZ(bays - 1) + 0.45
+  const len = BUF_SLOTS * BUF_PITCH + 0.1
+  const zc = RACK_Z0 - 0.6 - len / 2
+  return (
+    <>
+      {Array.from({ length: aisles }, (_, a) => (
+        <mesh key={`l${a}`} rotation-x={-Math.PI / 2} position={[aisleX(a), 0.025, (RACK_Z0 - 0.45 + lastZ) / 2]}>
+          <planeGeometry args={[1.9, lastZ - (RACK_Z0 - 0.45)]} />
+          <meshBasicMaterial color="#f97316" transparent opacity={0.13} />
+        </mesh>
+      ))}
+      {buffers.map((b) => {
+        const c = b.side === 'right' ? '#ef4444' : '#22c55e'
+        return (
+          <group key={b.id} position={[b.x, 0.03, zc]}>
+            <mesh rotation-x={-Math.PI / 2}>
+              <planeGeometry args={[1.2, len]} />
+              <meshBasicMaterial color={c} transparent opacity={0.2} />
+            </mesh>
+            <lineSegments rotation-x={-Math.PI / 2}>
+              <edgesGeometry args={[new THREE.PlaneGeometry(1.2, len)]} />
+              <lineBasicMaterial color={c} />
+            </lineSegments>
+            {Array.from({ length: BUF_SLOTS - 1 }, (_, i) => (
+              <mesh key={i} rotation-x={-Math.PI / 2} position={[0, 0.005, -len / 2 + (i + 1) * BUF_PITCH + 0.05]}>
+                <planeGeometry args={[1.2, 0.02]} />
+                <meshBasicMaterial color={c} transparent opacity={0.7} />
+              </mesh>
+            ))}
+          </group>
+        )
+      })}
+      <Tag position={[aisleX(0) - SIDE_OFF, 1.6, RACK_Z0 - 9.2]}>
+        <div className="tag" style={{ borderColor: '#ef4444' }}>Entrada pasillo (dcha.) · 6 palets</div>
+      </Tag>
+      <Tag position={[aisleX(0) + SIDE_OFF + 1.4, 1.6, RACK_Z0 - 9.2]}>
+        <div className="tag" style={{ borderColor: '#22c55e' }}>Salida pasillo (izq.) · 6 palets</div>
+      </Tag>
+    </>
+  )
+}
+
+/** Un palet en playa o en una zona de pasillo. Si cambia de hueco (la cola avanza) se desliza hasta el nuevo. */
+function PalletModel({ pallet }: { pallet: PalletItem }) {
+  const g = useRef<THREE.Group>(null)
+  const start = useRef<[number, number, number]>([pallet.x, 0, pallet.z]).current
+  useFrame((_, dt) => {
+    if (!g.current) return
+    const k = 1 - Math.exp(-dt * 5)
+    g.current.position.x += (pallet.x - g.current.position.x) * k
+    g.current.position.z += (pallet.z - g.current.position.z) * k
+  })
+  return (
+    <group ref={g} position={start}>
+      <PalletLoad seed={pallet.id} h={0.85} lite />
+      {pallet.kind === 'rec' && pallet.alta && (
+        <group position={[0.5, 0.125, 0.55]}>
+          <mesh position={[0, 0.5, 0]}>
+            <cylinderGeometry args={[0.012, 0.012, 1, 6]} />
+            <meshStandardMaterial color="#9ca3af" />
+          </mesh>
+          <mesh position={[0.12, 0.9, 0]}>
+            <boxGeometry args={[0.24, 0.14, 0.01]} />
+            <meshStandardMaterial color="#22c55e" emissive="#16a34a" emissiveIntensity={0.5} />
+          </mesh>
+        </group>
+      )}
+    </group>
+  )
+}
+
+export function Pallets({ pallets }: { pallets: PalletItem[] }) {
+  return (
+    <>
+      {pallets.map((p) => (
+        <PalletModel key={p.id} pallet={p} />
+      ))}
+    </>
+  )
+}
+

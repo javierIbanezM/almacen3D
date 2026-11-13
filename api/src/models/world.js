@@ -1,0 +1,350 @@
+/**
+ * Geometria del mundo 3D (compartida con web/src/models/geometry.ts).
+ *
+ * Disposicion de sur a norte (eje z):
+ *   patio y carreteras  ->  muelles (pared en DOCK_WALL_Z)  ->  playas  ->  calle frontal
+ *   ->  entradas de pasillo (zonas de 6 palets)  ->  bloque de racks  ->  zona de bultos.
+ * Los pasillos de estanteria corren a lo largo de +z y solo los recorren las trilaterales.
+ * Cada pasillo tiene un rack a cada lado; los racks de pasillos contiguos van espalda con espalda.
+ */
+export const AISLE_GAP = 4.5;
+export const BAY_W = 0.9; // paso entre palets: 0,8 m del palet de punta + 0,1 m de holgura
+export const LEVEL_H = 1.15;
+export const SIDE_OFF = 1.6; // eje del pasillo -> centro del palet
+export const RACK_HALF = 0.6; // media profundidad del rack (palet de 1,2 m)
+export const MODULE = 3; // palets por modulo (entre dos montantes)
+export const RACK_Z0 = 18.5;
+
+export const DOCK_WALL_Z = -13.5;
+export const TRUCK_LEN = 13.6; // semirremolque estandar: 33 palets europeos (11 filas x 3)
+export const TRUCK_Z = -14.1 - TRUCK_LEN / 2; // centro del remolque con el culo contra el muelle
+export const MOUTH_Z = -12.4; // boca del muelle, por dentro de la nave
+export const DEEP_Z = TRUCK_Z - TRUCK_LEN / 2 + 1; // fondo del remolque
+export const CORRIDOR_Z = 7.3; // calle entre las playas y las entradas de pasillo
+export const LANE_Z = -38; // calle este-oeste del patio
+export const TURN_Z = -50; // fin de la maniobra: camion mirando al sur, listo para retroceder
+export const STALL_Z = -64;
+export const YARD_Z = -74;
+export const SPAWN_Z = -100;
+export const CELL = 0.8;
+export const STALL_ANGLE = 0.55;
+
+// Playa de muelle: la capacidad de un remolque, 33 palets europeos = 11 filas x 3 de ancho, con el lado largo (1,2 m)
+// en la direccion del camion. Va en vertical, alineada con el remolque y delante de su muelle.
+export const PLAYA_COLS = 3;
+export const PLAYA_ROWS = 11;
+export const PLAYA_PX = 0.9; // paso en x: 0,8 m del palet + holgura
+export const PLAYA_PZ = 1.3; // paso en z: 1,2 m del palet + holgura
+export const PLAYA_W = PLAYA_COLS * PLAYA_PX; // 2,7 m
+export const PLAYA_D = PLAYA_ROWS * PLAYA_PZ; // 14,3 m
+export const PLAYA_Z0 = -9.5; // 4,6 m de apron desde el culo del camion (ver DOCK_WALL_Z)
+export const BUF_SLOTS = 6;
+export const BUF_PITCH = 1.3; // palet con su lado largo (1,2 m) en el sentido de marcha de la transpaleta + holgura
+
+export const aisleX = (aisle) => aisle * AISLE_GAP;
+export const bayZ = (bay) => RACK_Z0 + bay * BAY_W;
+
+export function buildFrontLayout(aisles, bays) {
+  const x0 = -4;
+  const x1 = (aisles - 1) * AISLE_GAP + SIDE_OFF + RACK_HALF + 3.5;
+  const width = x1 - x0;
+  const rackEnd = bayZ(bays - 1) + BAY_W / 2;
+
+  const n = Math.min(14, Math.max(2, Math.round(width / 6.2)));
+  const firstDispatch = Math.ceil(n / 2);
+  const docks = Array.from({ length: n }, (_, i) => ({
+    id: `M${i + 1}`,
+    kind: i < firstDispatch ? 'descarga' : 'carga',
+    x: x0 + ((i + 0.5) * width) / n,
+    z: DOCK_WALL_Z,
+  }));
+
+  // Una playa por muelle, alineada con su camion. Entre el culo del camion y la playa queda un apron de maniobra, y entre
+  // el final de la playa y las zonas de entrada/salida de los pasillos queda la calle frontal.
+  const playas = docks.map((d) => ({
+    id: `P-${d.id}`,
+    dock: d.id,
+    kind: d.kind === 'descarga' ? 'recepcion' : 'despacho',
+    name: `Playa ${d.id}`,
+    x: d.x - PLAYA_W / 2,
+    z: PLAYA_Z0,
+    w: PLAYA_W,
+    d: PLAYA_D,
+    cols: PLAYA_COLS,
+    rows: PLAYA_ROWS,
+  }));
+
+  // Zonas de 6 palets a la entrada de cada pasillo: derecha = entrada de mercancia, izquierda = salida de pedidos.
+  const buffers = [];
+  for (let a = 0; a < aisles; a++) {
+    buffers.push({ id: `B${a + 1}D`, aisle: a, side: 'right', x: aisleX(a) - SIDE_OFF });
+    buffers.push({ id: `B${a + 1}I`, aisle: a, side: 'left', x: aisleX(a) + SIDE_OFF });
+  }
+
+  const stalls = [];
+  for (let x = x0 + 3; x < x1 - 2; x += 6) stalls.push({ id: `E${stalls.length + 1}`, x, z: STALL_Z, angle: STALL_ANGLE });
+
+  return {
+    docks,
+    playas,
+    buffers,
+    stalls,
+    building: { x0, x1, z0: DOCK_WALL_Z, z1: rackEnd + 14 },
+    compound: { x0: x0 - 9, x1: x1 + 9, z0: -84, z1: rackEnd + 18 },
+    bulk: { x0: x0 + 3, x1: x0 + 3 + Math.min(30, width * 0.35), z0: rackEnd + 3, z1: rackEnd + 13 },
+    roads: { entryX: x0 - 5, exitX: x1 + 5, laneZ: LANE_Z },
+    rackZ0: RACK_Z0,
+  };
+}
+
+export const slotCount = (playa) => playa.cols * playa.rows;
+
+/** Hueco i del interior del remolque: 3 de ancho; la fila 0 es la del fondo (cabina) y se llena primero. */
+export function truckSlotXZ(dockX, i) {
+  const c = i % 3;
+  const r = Math.floor(i / 3);
+  return { x: dockX + (c - 1) * 0.82, z: TRUCK_Z - TRUCK_LEN / 2 + 0.75 + r * 1.2 };
+}
+
+/** Hueco i de una playa: columna c = i % 3, fila r = i / 3 (la fila 0 es la mas cercana al muelle). */
+export function slotXZ(playa, i) {
+  const c = i % playa.cols;
+  const r = Math.floor(i / playa.cols);
+  return { x: playa.x + ((c + 0.5) * playa.w) / playa.cols, z: playa.z + ((r + 0.5) * playa.d) / playa.rows };
+}
+
+/** Hueco i (0 = el mas cercano a la boca del pasillo) de una zona de 6 palets. */
+export function bufferSlotXZ(buf, i) {
+  return { x: buf.x, z: RACK_Z0 - 1.2 - i * BUF_PITCH };
+}
+
+/**
+ * Avanza `speed` unidades por la ruta. Cada punto puede llevar `rev: true` (marcha atras: el vehiculo
+ * se mueve hacia el punto pero mira en sentido contrario). `heading` es hacia donde MIRA el vehiculo.
+ * Devuelve true al llegar al final.
+ */
+export function advance(e, speed) {
+  let left = speed;
+  while (left > 0 && e.path.length) {
+    const t = e.path[0];
+    const dx = t.x - e.x;
+    const dz = t.z - e.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 1e-6) {
+      e.path.shift();
+      continue;
+    }
+    const move = Math.atan2(dx, dz);
+    e.heading = t.rev ? move + Math.PI : move;
+    if (d <= left) {
+      e.x = t.x;
+      e.z = t.z;
+      left -= d;
+      e.path.shift();
+    } else {
+      e.x += (dx / d) * left;
+      e.z += (dz / d) * left;
+      left = 0;
+    }
+  }
+  return e.path.length === 0;
+}
+
+/** Redondea las esquinas de una ruta (chaflan) para que los giros no sean en angulo recto. */
+export function chamfer(pts, r = 3.5) {
+  if (pts.length < 3) return pts.slice();
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const c = pts[i + 1];
+    const d1 = Math.hypot(b.x - a.x, b.z - a.z);
+    const d2 = Math.hypot(c.x - b.x, c.z - b.z);
+    const k1 = Math.min(r, d1 / 2);
+    const k2 = Math.min(r, d2 / 2);
+    out.push({ x: b.x - ((b.x - a.x) / d1) * k1, z: b.z - ((b.z - a.z) / d1) * k1 });
+    out.push({ x: b.x + ((c.x - b.x) / d2) * k2, z: b.z + ((c.z - b.z) / d2) * k2 });
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+class MinHeap {
+  constructor() {
+    this.a = [];
+  }
+  get size() {
+    return this.a.length;
+  }
+  push(item) {
+    const a = this.a;
+    a.push(item);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (a[p][0] <= a[i][0]) break;
+      [a[p], a[i]] = [a[i], a[p]];
+      i = p;
+    }
+  }
+  pop() {
+    const a = this.a;
+    const top = a[0];
+    const last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let m = i;
+        if (l < a.length && a[l][0] < a[m][0]) m = l;
+        if (r < a.length && a[r][0] < a[m][0]) m = r;
+        if (m === i) break;
+        [a[m], a[i]] = [a[i], a[m]];
+        i = m;
+      }
+    }
+    return top;
+  }
+}
+
+/**
+ * Cuadricula de navegacion de personas y transpaletas dentro de la nave.
+ * El bloque de racks (con sus pasillos, solo para trilaterales), la zona de bultos y las paredes son
+ * obstaculos solidos; los muelles solo se cruzan por sus puertas.
+ */
+export function createNav(front, aisles, bays) {
+  const b = front.building;
+  const gx0 = b.x0 - 1.6;
+  const gz0 = -25;
+  const nx = Math.ceil((b.x1 + 1.6 - gx0) / CELL);
+  const nz = Math.ceil((b.z1 + 1.6 - gz0) / CELL);
+  const PAD = 0.3;
+  const rects = [[aisleX(0) - SIDE_OFF - RACK_HALF - PAD, aisleX(aisles - 1) + SIDE_OFF + RACK_HALF + PAD, RACK_Z0 - BAY_W / 2 - PAD, bayZ(bays - 1) + BAY_W / 2 + PAD]];
+  if (front.bulk) rects.push([front.bulk.x0 - PAD, front.bulk.x1 + PAD, front.bulk.z0 - PAD, front.bulk.z1 + PAD]);
+
+  /** Colision fisica: dentro del bloque de racks o de la zona de bultos, ampliado por `pad` (radio del trabajador). */
+  const inObstacle = (x, z, pad = 0) =>
+    rects.some((r) => x >= r[0] + PAD - pad && x <= r[1] - PAD + pad && z >= r[2] + PAD - pad && z <= r[3] - PAD + pad);
+  const inRect = (x, z) => rects.some((r) => x >= r[0] && x <= r[1] && z >= r[2] && z <= r[3]);
+  const doorAt = (x, z) => z < DOCK_WALL_Z + 0.5 && z > DEEP_Z - 2 && front.docks.some((d) => Math.abs(x - d.x) < 1.3);
+
+  const walk = new Uint8Array(nx * nz);
+  for (let j = 0; j < nz; j++) {
+    for (let i = 0; i < nx; i++) {
+      const x = gx0 + (i + 0.5) * CELL;
+      const z = gz0 + (j + 0.5) * CELL;
+      const inside = x >= b.x0 + 0.3 && x <= b.x1 - 0.3 && z >= DOCK_WALL_Z + 0.5 && z <= b.z1 - 0.3;
+      walk[j * nx + i] = inside ? (inRect(x, z) ? 0 : 1) : doorAt(x, z) ? 1 : 0;
+    }
+  }
+
+  const cellOf = (x, z) => [Math.floor((x - gx0) / CELL), Math.floor((z - gz0) / CELL)];
+  const ok = (i, j) => i >= 0 && j >= 0 && i < nx && j < nz && walk[j * nx + i] === 1;
+  const isWalkable = (x, z) => {
+    const [i, j] = cellOf(x, z);
+    return ok(i, j);
+  };
+
+  function snap(x, z) {
+    const [i0, j0] = cellOf(x, z);
+    if (ok(i0, j0)) return [i0, j0];
+    for (let r = 1; r <= 10; r++) {
+      let best = null;
+      let bd = Infinity;
+      for (let j = j0 - r; j <= j0 + r; j++) {
+        for (let i = i0 - r; i <= i0 + r; i++) {
+          if (Math.max(Math.abs(i - i0), Math.abs(j - j0)) !== r || !ok(i, j)) continue;
+          const d = (i - i0) ** 2 + (j - j0) ** 2;
+          if (d < bd) {
+            bd = d;
+            best = [i, j];
+          }
+        }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  function lineClear(p, q) {
+    const steps = Math.ceil(Math.hypot(q.x - p.x, q.z - p.z) / 0.3);
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      if (!isWalkable(p.x + (q.x - p.x) * t, p.z + (q.z - p.z) * t)) return false;
+    }
+    return true;
+  }
+
+  const SQ2 = Math.SQRT2;
+  const DIRS = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, SQ2], [1, -1, SQ2], [-1, 1, SQ2], [-1, -1, SQ2]];
+
+  function astar(s, t) {
+    const goal = t[1] * nx + t[0];
+    const g = new Float32Array(nx * nz).fill(Infinity);
+    const from = new Int32Array(nx * nz).fill(-1);
+    const heap = new MinHeap();
+    const start = s[1] * nx + s[0];
+    g[start] = 0;
+    heap.push([0, start]);
+    const h = (i, j) => {
+      const dx = Math.abs(i - t[0]);
+      const dz = Math.abs(j - t[1]);
+      return dx + dz + (SQ2 - 2) * Math.min(dx, dz);
+    };
+    while (heap.size) {
+      const [, cur] = heap.pop();
+      if (cur === goal) break;
+      const ci = cur % nx;
+      const cj = (cur - ci) / nx;
+      for (const [di, dj, cost] of DIRS) {
+        const ni = ci + di;
+        const nj = cj + dj;
+        if (!ok(ni, nj)) continue;
+        if (di !== 0 && dj !== 0 && (!ok(ci + di, cj) || !ok(ci, cj + dj))) continue;
+        const idx = nj * nx + ni;
+        const ng = g[cur] + cost;
+        if (ng < g[idx]) {
+          g[idx] = ng;
+          from[idx] = cur;
+          heap.push([ng + h(ni, nj), idx]);
+        }
+      }
+    }
+    if (from[goal] === -1 && goal !== start) return null;
+    const cells = [];
+    for (let c = goal; c !== -1; c = from[c]) cells.push(c);
+    return cells.reverse().map((c) => {
+      const i = c % nx;
+      const j = (c - i) / nx;
+      return { x: gx0 + (i + 0.5) * CELL, z: gz0 + (j + 0.5) * CELL };
+    });
+  }
+
+  return {
+    isWalkable,
+    inObstacle,
+    /** Ruta sin atravesar obstaculos: A* + suavizado por linea de vista. */
+    path(a, b2) {
+      const s = snap(a.x, a.z);
+      const t = snap(b2.x, b2.z);
+      const cells = s && t ? astar(s, t) : null;
+      if (!cells) return [{ x: a.x, z: a.z }, { x: b2.x, z: b2.z }];
+      // Si el punto exacto cae en una celda ocupada, se usa el centro de la celda libre mas cercana.
+      const center = (c) => ({ x: gx0 + (c[0] + 0.5) * CELL, z: gz0 + (c[1] + 0.5) * CELL });
+      const from = isWalkable(a.x, a.z) ? { x: a.x, z: a.z } : center(s);
+      const to = isWalkable(b2.x, b2.z) ? { x: b2.x, z: b2.z } : center(t);
+      const pts = [from, ...cells, to];
+      const out = [pts[0]];
+      let anchor = 0;
+      while (anchor < pts.length - 1) {
+        let j = pts.length - 1;
+        while (j > anchor + 1 && !lineClear(pts[anchor], pts[j])) j--;
+        out.push(pts[j]);
+        anchor = j;
+      }
+      return out;
+    },
+  };
+}
