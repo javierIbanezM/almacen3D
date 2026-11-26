@@ -14,9 +14,13 @@ type Coord = Pick<Pos, 'aisle' | 'side' | 'bay' | 'level'>
 export const aisleX = (aisle: number): number => aisle * AISLE_GAP
 export const bayZ = (bay: number): number => RACK_Z0 + bay * BAY_W
 
-/** Pasillos A, B, C... (AA, AB... si hubiera mas de 26). */
-export function aisleLetter(aisle: number): string {
-  return aisle < 26 ? String.fromCharCode(65 + aisle) : String.fromCharCode(64 + Math.floor(aisle / 26)) + String.fromCharCode(65 + (aisle % 26))
+/**
+ * Pasillos A, B, C... empezando por el extremo de mayor x (el mismo extremo donde estan el muelle M5 y la playa 201;
+ * ver api/src/models/world.js). El indice de pasillo crece de x bajo a x alto, asi que la letra va al reves del indice.
+ */
+export function aisleLetter(aisle: number, totalAisles: number): string {
+  const i = totalAisles - 1 - aisle
+  return i < 26 ? String.fromCharCode(65 + i) : String.fromCharCode(64 + Math.floor(i / 26)) + String.fromCharCode(65 + (i % 26))
 }
 
 /** Lado visto desde la trilateral al entrar al pasillo: 0 = derecha (D), 1 = izquierda (I). */

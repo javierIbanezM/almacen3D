@@ -17,10 +17,11 @@ export function createStreamController(model, pollMs) {
 
     async tick() {
       if (polling) return;
+      // Sin nadie mirando no hace falta avanzar la simulacion (ni, en SOURCE=sql, consultar la base de datos).
+      if (clients.size === 0) return;
       polling = true;
       try {
         const changed = await model.refresh();
-        if (clients.size === 0) return;
         const msg = renderSse('update', renderUpdate(model, changed));
         for (const c of clients) c.write(msg);
       } catch (err) {

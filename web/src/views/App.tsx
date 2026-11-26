@@ -22,7 +22,8 @@ export default function App() {
 
   const b = data.layout.building
   const area = b ? Math.round((b.x1 - b.x0) * (b.z1 - b.z0)) : 0
-  const subtitle = `Bodega en vivo${area ? ` · ${area.toLocaleString('es-CL')} m²` : ''} · ${data.mode === 'demo' ? 'simulación' : 'SQL Server'}`
+  const modeLabel = data.mode === 'demo' ? 'simulación' : data.mode === 'events' ? 'eventos reales' : 'SQL Server'
+  const subtitle = `Bodega en vivo${area ? ` · ${area.toLocaleString('es-CL')} m²` : ''} · ${modeLabel}`
 
   return (
     <div className={c.selected ? 'app has-right' : 'app'}>
@@ -76,6 +77,7 @@ export default function App() {
           selected={c.selected}
           rackPositions={c.rackPositions}
           levels={data.layout.levels}
+          aisles={data.layout.aisles}
           colorCtx={c.colorCtx}
           proposal={c.proposal}
           onSelect={c.focusPosition}

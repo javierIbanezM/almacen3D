@@ -41,6 +41,14 @@ export const PLAYA_Z0 = -9.5; // 4,6 m de apron desde el culo del camion (ver DO
 export const BUF_SLOTS = 6;
 export const BUF_PITCH = 1.3; // palet con su lado largo (1,2 m) en el sentido de marcha de la transpaleta + holgura
 
+// Muelles y playas reales: 10 puertas fijas, numeradas M5..M14 y playas 201..210 (una por muelle).
+// El pasillo "A" (ver domain.js: aisleLetter) esta en el extremo de mayor x; por eso el muelle/playa de ESE extremo
+// recibe el numero mas bajo (M5 / 201) y el del extremo opuesto el mas alto (M14 / 210): al reves que el indice fisico,
+// que crece de x bajo a x alto. Hay un pilar de la marquesina cada 2 puertas: entre 202-203, 204-205, 206-207, 208-209.
+export const DOCK_COUNT = 10;
+export const DOCK_FIRST_NUM = 5;
+export const PLAYA_FIRST_NUM = 201;
+
 export const aisleX = (aisle) => aisle * AISLE_GAP;
 export const bayZ = (bay) => RACK_Z0 + bay * BAY_W;
 
@@ -50,22 +58,27 @@ export function buildFrontLayout(aisles, bays) {
   const width = x1 - x0;
   const rackEnd = bayZ(bays - 1) + BAY_W / 2;
 
-  const n = Math.min(14, Math.max(2, Math.round(width / 6.2)));
+  const n = DOCK_COUNT;
   const firstDispatch = Math.ceil(n / 2);
-  const docks = Array.from({ length: n }, (_, i) => ({
-    id: `M${i + 1}`,
-    kind: i < firstDispatch ? 'descarga' : 'carga',
-    x: x0 + ((i + 0.5) * width) / n,
-    z: DOCK_WALL_Z,
-  }));
+  const docks = Array.from({ length: n }, (_, i) => {
+    // i asciende de x bajo a x alto (como los pasillos); el numero de muelle desciende en el mismo sentido.
+    const num = DOCK_FIRST_NUM + (n - 1 - i);
+    return {
+      id: `M${num}`,
+      num,
+      kind: i >= n - firstDispatch ? 'descarga' : 'carga',
+      x: x0 + ((i + 0.5) * width) / n,
+      z: DOCK_WALL_Z,
+    };
+  });
 
   // Una playa por muelle, alineada con su camion. Entre el culo del camion y la playa queda un apron de maniobra, y entre
   // el final de la playa y las zonas de entrada/salida de los pasillos queda la calle frontal.
   const playas = docks.map((d) => ({
-    id: `P-${d.id}`,
+    id: String(PLAYA_FIRST_NUM + (d.num - DOCK_FIRST_NUM)),
     dock: d.id,
     kind: d.kind === 'descarga' ? 'recepcion' : 'despacho',
-    name: `Playa ${d.id}`,
+    name: `Playa ${PLAYA_FIRST_NUM + (d.num - DOCK_FIRST_NUM)}`,
     x: d.x - PLAYA_W / 2,
     z: PLAYA_Z0,
     w: PLAYA_W,
@@ -73,6 +86,10 @@ export function buildFrontLayout(aisles, bays) {
     cols: PLAYA_COLS,
     rows: PLAYA_ROWS,
   }));
+
+  // Pilares de la marquesina: uno cada 2 muelles (nunca en la propia puerta, para no estorbar la maniobra del camion).
+  const pillars = [];
+  for (let i = 1; i < n - 1; i += 2) pillars.push({ id: `PIL-${i}`, x: (docks[i].x + docks[i + 1].x) / 2, z: DOCK_WALL_Z + 1.4 });
 
   // Zonas de 6 palets a la entrada de cada pasillo: derecha = entrada de mercancia, izquierda = salida de pedidos.
   const buffers = [];
@@ -84,11 +101,17 @@ export function buildFrontLayout(aisles, bays) {
   const stalls = [];
   for (let x = x0 + 3; x < x1 - 2; x += 6) stalls.push({ id: `E${stalls.length + 1}`, x, z: STALL_Z, angle: STALL_ANGLE });
 
+  // Puerta externa junto a la playa 210 (el extremo de menor x): por donde entran/salen los bultos cuyo otro
+  // extremo (origen o destino) no es una ubicacion propia de este visor (miniload, consolidacion, otra zona...).
+  const externalDoor = { x: playas[0].x - 3, z: CORRIDOR_Z };
+
   return {
     docks,
     playas,
+    pillars,
     buffers,
     stalls,
+    externalDoor,
     building: { x0, x1, z0: DOCK_WALL_Z, z1: rackEnd + 14 },
     compound: { x0: x0 - 9, x1: x1 + 9, z0: -84, z1: rackEnd + 18 },
     bulk: { x0: x0 + 3, x1: x0 + 3 + Math.min(30, width * 0.35), z0: rackEnd + 3, z1: rackEnd + 13 },
@@ -116,6 +139,14 @@ export function slotXZ(playa, i) {
 /** Hueco i (0 = el mas cercano a la boca del pasillo) de una zona de 6 palets. */
 export function bufferSlotXZ(buf, i) {
   return { x: buf.x, z: RACK_Z0 - 1.2 - i * BUF_PITCH };
+}
+
+/**
+ * Punto de espera junto a la boca de un muelle, para un evento que referencia un codigo de muelle (p. ej. "M7")
+ * sin que haya un camion simulado alli. Varios palets seguidos se reparten en una fila corta hacia el patio.
+ */
+export function dockApronSlotXZ(dock, i) {
+  return { x: dock.x + ((i % 3) - 1) * 0.95, z: MOUTH_Z - 1.6 - Math.floor(i / 3) * 1.3 };
 }
 
 /**
@@ -221,12 +252,33 @@ export function createNav(front, aisles, bays) {
   const nx = Math.ceil((b.x1 + 1.6 - gx0) / CELL);
   const nz = Math.ceil((b.z1 + 1.6 - gz0) / CELL);
   const PAD = 0.3;
-  const rects = [[aisleX(0) - SIDE_OFF - RACK_HALF - PAD, aisleX(aisles - 1) + SIDE_OFF + RACK_HALF + PAD, RACK_Z0 - BAY_W / 2 - PAD, bayZ(bays - 1) + BAY_W / 2 + PAD]];
-  if (front.bulk) rects.push([front.bulk.x0 - PAD, front.bulk.x1 + PAD, front.bulk.z0 - PAD, front.bulk.z1 + PAD]);
+  // "Duros": nadie (salvo la trilateral dentro de su propio pasillo) puede estar aqui jamas.
+  const hardRects = [[aisleX(0) - SIDE_OFF - RACK_HALF - PAD, aisleX(aisles - 1) + SIDE_OFF + RACK_HALF + PAD, RACK_Z0 - BAY_W / 2 - PAD, bayZ(bays - 1) + BAY_W / 2 + PAD]];
+  if (front.bulk) hardRects.push([front.bulk.x0 - PAD, front.bulk.x1 + PAD, front.bulk.z0 - PAD, front.bulk.z1 + PAD]);
+  const PILLAR_R = 0.4;
+  for (const p of front.pillars ?? []) hardRects.push([p.x - PILLAR_R - PAD, p.x + PILLAR_R + PAD, p.z - PILLAR_R - PAD, p.z + PILLAR_R + PAD]);
 
-  /** Colision fisica: dentro del bloque de racks o de la zona de bultos, ampliado por `pad` (radio del trabajador). */
+  // "Blandos" (mercancia): playas y zonas de entrada/salida de pasillo. Un NPC que no vaya A ESA zona no la
+  // cruza por encima de los palets (se evita al enrutar), pero el que SI trabaja ahi entra en linea recta por
+  // su propia columna (tramo final sin "nav"), sin pasar por este chequeo. Solo se evita si queda hueco real
+  // para rodearla; en una nave muy estrecha (de prueba) donde las playas casi se tocan, se deja sin bloquear
+  // para no dejar el almacen intransitable.
+  const softRects = [];
+  const minGap = front.docks.length > 1 ? Math.abs(front.docks[1].x - front.docks[0].x) : Infinity;
+  if (front.playas && minGap > (front.playas[0]?.w ?? 0) + 2) {
+    for (const p of front.playas) softRects.push([p.x - PAD, p.x + p.w + PAD, p.z - PAD, p.z + p.d + PAD]);
+  }
+  const bufLen = BUF_SLOTS * BUF_PITCH + 0.1;
+  const bufZc = RACK_Z0 - 0.6 - bufLen / 2;
+  const bufHalfW = 0.6;
+  for (const buf of front.buffers ?? []) softRects.push([buf.x - bufHalfW - PAD, buf.x + bufHalfW + PAD, bufZc - bufLen / 2 - PAD, bufZc + bufLen / 2 + PAD]);
+
+  const rects = [...hardRects, ...softRects];
+
+  /** Colision fisica solida: dentro del bloque de racks, la zona de bultos o un pilar, ampliado por `pad` (radio
+   * del trabajador). NO incluye playas ni zonas de pasillo (esas se pueden pisar al trabajar ahi). */
   const inObstacle = (x, z, pad = 0) =>
-    rects.some((r) => x >= r[0] + PAD - pad && x <= r[1] - PAD + pad && z >= r[2] + PAD - pad && z <= r[3] - PAD + pad);
+    hardRects.some((r) => x >= r[0] + PAD - pad && x <= r[1] - PAD + pad && z >= r[2] + PAD - pad && z <= r[3] - PAD + pad);
   const inRect = (x, z) => rects.some((r) => x >= r[0] && x <= r[1] && z >= r[2] && z <= r[3]);
   const doorAt = (x, z) => z < DOCK_WALL_Z + 0.5 && z > DEEP_Z - 2 && front.docks.some((d) => Math.abs(x - d.x) < 1.3);
 

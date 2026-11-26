@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { Tag } from './Tag'
 import * as THREE from 'three'
-import { LEVEL_H, SIDE_OFF, aisleLetter } from '../models/geometry'
+import { AISLE_GAP, LEVEL_H, SIDE_OFF, aisleLetter } from '../models/geometry'
 import { ROLE_CODE, ROLE_COLOR } from '../models/types'
 import type { Truck, Worker } from '../models/types'
 import { hash, useSmoothMove } from './motion'
@@ -99,10 +99,12 @@ function Person({ vest, y = 0, seated = false, hat = '#f8fafc' }: { vest: string
   )
 }
 
-function Badge({ worker, hover, y }: { worker: Worker; hover: boolean; y: number }) {
+function Badge({ worker, hover, y, aisles = 26 }: { worker: Worker; hover: boolean; y: number; aisles?: number }) {
   const color = ROLE_COLOR[worker.role]
   const n = parseInt(worker.id.split('-')[1] ?? '0', 10)
-  const code = worker.role === 'trilateral' ? aisleLetter(n - 1) : `${ROLE_CODE[worker.role]}${n}`
+  // Con un pool de trilaterales compartido entre pasillos, el pasillo que muestra la insignia es el de su
+  // posicion actual (puede cambiar), no uno fijo por su numero de maquina.
+  const code = worker.role === 'trilateral' ? aisleLetter(Math.round(worker.x / AISLE_GAP), aisles) : `${ROLE_CODE[worker.role]}${n}`
   return (
     <Tag position={[0, y, 0]} zIndexRange={hover ? [30, 20] : [5, 0]}>
       {hover ? (
@@ -287,7 +289,7 @@ function FootWorker({ worker, color }: { worker: Worker; color: string }) {
  * Trilateral (carretilla de pasillo estrecho): chasis con mastil alto y cabina que sube con las horquillas.
  * Las horquillas giran hacia el lado del rack y se extienden para meter o sacar el palet.
  */
-function Trilateral({ worker, levels }: { worker: Worker; levels: number }) {
+function Trilateral({ worker, levels, aisles }: { worker: Worker; levels: number; aisles: number }) {
   const { group, start, startRot } = useSmoothMove(worker.x, worker.z, worker.heading)
   const carriage = useRef<THREE.Group>(null)
   const reach = useRef<THREE.Group>(null)
@@ -395,13 +397,13 @@ function Trilateral({ worker, levels }: { worker: Worker; levels: number }) {
           )}
         </group>
       </group>
-      <Badge worker={worker} hover={hover} y={H + 0.9} />
+      <Badge worker={worker} hover={hover} y={H + 0.9} aisles={aisles} />
     </group>
   )
 }
 
-export function WorkerModel({ worker, levels }: { worker: Worker; levels: number }) {
-  if (worker.role === 'trilateral') return <Trilateral worker={worker} levels={levels} />
+export function WorkerModel({ worker, levels, aisles }: { worker: Worker; levels: number; aisles: number }) {
+  if (worker.role === 'trilateral') return <Trilateral worker={worker} levels={levels} aisles={aisles} />
   if (worker.role === 'receiver') return <FootWorker worker={worker} color={ROLE_COLOR.receiver} />
   return <PalletJack worker={worker} color={ROLE_COLOR[worker.role]} />
 }

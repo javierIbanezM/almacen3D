@@ -7,20 +7,51 @@ const pad = (n, w = 2) => String(n).padStart(w, '0');
 /** Numero de rack: cada pasillo tiene dos (lado 0 y 1); los racks 2k y 2k+1 van espalda con espalda. */
 export const rackNumber = (aisle, side) => aisle * 2 + side + 1;
 
-/** Pasillos A, B, C... (AA, AB... si hubiera mas de 26). */
-export function aisleLetter(aisle) {
-  return aisle < 26 ? String.fromCharCode(65 + aisle) : String.fromCharCode(64 + Math.floor(aisle / 26)) + String.fromCharCode(65 + (aisle % 26));
+/**
+ * Pasillos A, B, C... empezando por el extremo de mayor x (el mismo extremo donde estan el muelle M5 y la playa 201;
+ * ver world.js). El indice de pasillo crece de x bajo a x alto, asi que la letra va al reves del indice.
+ */
+export function aisleLetter(aisle, totalAisles) {
+  const i = totalAisles - 1 - aisle;
+  return i < 26 ? String.fromCharCode(65 + i) : String.fromCharCode(64 + Math.floor(i / 26)) + String.fromCharCode(65 + (i % 26));
+}
+
+/** Indice de pasillo (0 = x mas bajo) a partir de su letra. Inverso de aisleLetter; null si la letra no es valida. */
+export function aisleIndexFromLetter(letter, totalAisles) {
+  const s = letter.toUpperCase();
+  let i;
+  if (s.length === 1) i = s.charCodeAt(0) - 65;
+  else if (s.length === 2) i = (s.charCodeAt(0) - 64) * 26 + (s.charCodeAt(1) - 65);
+  else return null;
+  if (i < 0 || i >= totalAisles) return null;
+  return totalAisles - 1 - i;
 }
 
 /** Lado visto por la trilateral al entrar al pasillo: 0 = derecha (D), 1 = izquierda (I). */
 export const sideLetter = (side) => (side ? 'I' : 'D');
+export const sideFromLetter = (letter) => (letter.toUpperCase() === 'I' ? 1 : letter.toUpperCase() === 'D' ? 0 : null);
 
 /**
  * Codigo de ubicacion: PASILLO-LADO-POSICION-ALTURA, p. ej. C-D-045-03.
  * La posicion va de 1 a N en modulos de 3 palets de punta; la altura de 1 a 11 (indices base 0 -> base 1).
  */
-export function makeId(aisle, side, bay, level) {
-  return `${aisleLetter(aisle)}-${sideLetter(side)}-${pad(bay + 1, 3)}-${pad(level + 1)}`;
+export function makeId(aisle, side, bay, level, totalAisles) {
+  return `${aisleLetter(aisle, totalAisles)}-${sideLetter(side)}-${pad(bay + 1, 3)}-${pad(level + 1)}`;
+}
+
+const LOCATION_RE = /^([A-Z]{1,2})-([DI])-(\d{1,3})-(\d{1,2})$/;
+
+/**
+ * Interpreta un codigo de ubicacion de rack (PASILLO-LADO-POSICION-ALTURA). Devuelve null si no tiene ese formato
+ * o si el pasillo queda fuera del total configurado (puede ser un codigo de playa o de muelle en su lugar).
+ */
+export function parseLocationCode(code, totalAisles) {
+  const m = LOCATION_RE.exec(String(code).trim().toUpperCase());
+  if (!m) return null;
+  const aisle = aisleIndexFromLetter(m[1], totalAisles);
+  const side = sideFromLetter(m[2]);
+  if (aisle === null || side === null) return null;
+  return { aisle, side, bay: Number(m[3]) - 1, level: Number(m[4]) - 1 };
 }
 
 export function zoneFor(aisle, aisles) {

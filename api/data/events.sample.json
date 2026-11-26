@@ -1,0 +1,7 @@
+[
+  { "id": "evt-1", "from": "201", "to": "J-D-010-03", "sku": "SKU-90001", "desc": "Ejemplo: entrada de playa a rack", "qty": 24 },
+  { "id": "evt-2", "from": "F-I-050-05", "to": "206", "desc": "Ejemplo: picking de rack a playa" },
+  { "id": "evt-3", "from": "J-D-010-04", "to": "J-D-012-07", "desc": "Ejemplo: reordenacion dentro del mismo pasillo" },
+  { "id": "evt-4", "from": "C-D-020-02", "to": "N-I-060-09", "desc": "Ejemplo: traslado entre pasillos distintos" },
+  { "id": "evt-5", "from": "M7", "to": "201", "desc": "Ejemplo: desde un muelle hasta una playa" }
+]

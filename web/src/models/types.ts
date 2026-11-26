@@ -10,6 +10,8 @@ export interface Pos {
   side: 0 | 1
   bay: number
   level: number
+  /** Codigo de ubicacion real tal cual viene de la BD (solo en modo sql, p. ej. "602A0120101"). */
+  ubic?: string
   status: Status
   sku: string | null
   desc: string | null
@@ -23,7 +25,14 @@ export interface Pos {
 
 export interface Dock {
   id: string
+  num: number
   kind: 'descarga' | 'carga'
+  x: number
+  z: number
+}
+
+export interface Pillar {
+  id: string
   x: number
   z: number
 }
@@ -61,6 +70,7 @@ export interface Layout {
   levels: number
   docks: Dock[]
   playas: Playa[]
+  pillars: Pillar[]
   buffers: Buffer[]
   stalls: Stall[]
   building: { x0: number; x1: number; z0: number; z1: number } | null
@@ -70,7 +80,7 @@ export interface Layout {
   rackZ0: number
 }
 
-export type WorkerRole = 'loader' | 'unloader' | 'orderPicker' | 'putaway' | 'receiver' | 'trilateral'
+export type WorkerRole = 'loader' | 'unloader' | 'orderPicker' | 'putaway' | 'receiver' | 'trilateral' | 'liveMove'
 
 export interface Worker {
   id: string
@@ -99,12 +109,14 @@ export interface Truck {
   loaded: number
   capacity: number
   remaining: number
+  time: number
 }
 
 export interface PalletItem {
   id: string
   kind: 'rec' | 'des' | 'in' | 'out'
   where: string
+  slot: number
   x: number
   z: number
   label: string
@@ -210,6 +222,7 @@ export const ROLE_COLOR: Record<WorkerRole, string> = {
   unloader: '#a855f7',
   receiver: '#facc15',
   trilateral: '#f97316',
+  liveMove: '#06b6d4',
 }
 
 export const ROLE_LABEL: Record<WorkerRole, string> = {
@@ -219,6 +232,7 @@ export const ROLE_LABEL: Record<WorkerRole, string> = {
   unloader: 'Descarga camiones (violeta)',
   receiver: 'Recepción a pie (amarillo)',
   trilateral: 'Trilateral (naranja)',
+  liveMove: 'Movimiento real (cian)',
 }
 
-export const ROLE_CODE: Record<WorkerRole, string> = { loader: 'C', orderPicker: 'P', putaway: 'U', unloader: 'D', receiver: 'R', trilateral: 'T' }
+export const ROLE_CODE: Record<WorkerRole, string> = { loader: 'C', orderPicker: 'P', putaway: 'U', unloader: 'D', receiver: 'R', trilateral: 'T', liveMove: 'M' }

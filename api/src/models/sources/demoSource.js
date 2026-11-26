@@ -1,5 +1,6 @@
 import { aisleLetter, distanceToDock, makeId, rackNumber, zoneFor } from '../domain.js';
 import { createCatalog } from '../catalog.js';
+import { createTaskEngine, mkWorker } from '../taskEngine.js';
 import {
   BUF_SLOTS,
   LEVEL_H,
@@ -31,7 +32,9 @@ const plate = () => `${letter()}${letter()}-${10 + rnd(90)}-${letter()}${letter(
 const round = (n) => Math.round(n * 100) / 100;
 const MAX_TRUCKS = 24;
 const WORK = 1.6; // segundos de coger o dejar un palet (las horquillas suben o bajan)
-const TRUCK_TIMEOUT = 900; // s: un camion que no completa su pedido se va igualmente
+// s: un camion que no completa su pedido se va igualmente. Con un pool de 5 operarios compartidos (en vez de uno
+// dedicado por tarea) un pedido grande tarda mas en completarse, asi que el margen es mayor que antes.
+export const TRUCK_TIMEOUT = 2700;
 
 function randomStatus() {
   const r = Math.random();
@@ -93,7 +96,7 @@ export function createDemoSource({ aisles, bays, levels }) {
     for (let s = 0; s < 2; s++) {
       for (let b = 0; b < bays; b++) {
         for (let l = 0; l < levels; l++) {
-          const p = { id: makeId(a, s, b, l), zone: zoneFor(a, aisles), rack: rackNumber(a, s), aisle: a, side: s, bay: b, level: l };
+          const p = { id: makeId(a, s, b, l, aisles), zone: zoneFor(a, aisles), rack: rackNumber(a, s), aisle: a, side: s, bay: b, level: l };
           p.dist = distanceToDock(p, front.docks);
           fill(p, randomStatus());
           positions.push(p);
@@ -366,84 +369,8 @@ export function createDemoSource({ aisles, bays, levels }) {
     }
   }
 
-  // --- motor de tareas por tramos ---
-  // Un tramo: { label, points:[{x,z,rev?,nav?}], kind?:'pick'|'drop', wait?(s), standoff?, backoff?, fork?, lateral?, onArrive?, onEnd? }.
-  //  - `nav:true` calcula la ruta A* desde donde este.
-  //  - `standoff`: la maquina se detiene esa distancia antes del punto, para que el palet que lleva en las horquillas
-  //    quede justo sobre el.
-  //  - `backoff`: al terminar, la maquina retrocede esa distancia (suelta o coge el palet y se aparta).
-  //  - `onEnd` se ejecuta al TERMINAR la espera (coger o dejar el palet lleva tiempo, con las horquillas en movimiento).
-  function expand(w, leg) {
-    const out = [];
-    let cur = { x: w.x, z: w.z };
-    for (const p of leg.points) {
-      if (p.nav) out.push(...nav.path(cur, p).slice(1));
-      else out.push({ x: p.x, z: p.z, rev: p.rev });
-      cur = p;
-    }
-    if (leg.standoff && out.length) {
-      const last = out[out.length - 1];
-      const prev = out.length > 1 ? out[out.length - 2] : { x: w.x, z: w.z };
-      const d = Math.hypot(last.x - prev.x, last.z - prev.z);
-      if (d > leg.standoff + 0.2) {
-        out[out.length - 1] = { x: last.x - ((last.x - prev.x) / d) * leg.standoff, z: last.z - ((last.z - prev.z) / d) * leg.standoff, rev: last.rev };
-      } else if (d > 0.05) {
-        out.pop();
-        if (!out.length) out.push({ x: prev.x, z: prev.z });
-      }
-    }
-    return out;
-  }
-
-  function finishLeg(w) {
-    const leg = w.leg;
-    leg.onEnd?.();
-    w.leg = null;
-    w.arrived = false;
-    if (leg.backoff) {
-      const h = w.heading;
-      w.legs.unshift({ label: 'Retrocediendo', points: [{ x: w.x - Math.sin(h) * leg.backoff, z: w.z - Math.cos(h) * leg.backoff, rev: true }] });
-    }
-  }
-
-  function stepWorker(w, dt) {
-    if (w.leg && w.arrived) {
-      if (w.wait > 0) {
-        w.wait -= dt;
-        return;
-      }
-      finishLeg(w);
-    } else if (!w.leg && w.wait > 0) {
-      w.wait -= dt;
-      return;
-    }
-    if (!w.leg) {
-      if (w.legs.length === 0) {
-        w.action = 'Esperando';
-        const task = w.assign(w);
-        if (!task) return;
-        w.legs = task;
-      }
-      w.leg = w.legs.shift();
-      w.path = expand(w, w.leg);
-      w.action = w.leg.label;
-      w.arrived = false;
-    }
-    if (advance(w, w.speed * dt)) {
-      w.arrived = true;
-      w.leg.onArrive?.();
-      w.wait = w.leg.wait ?? 0;
-      if (w.wait <= 0) finishLeg(w);
-    }
-  }
-
-  /** Altura de horquillas (m) y lado de trabajo de la trilateral (-1 derecha, +1 izquierda), para animarlos en el visor. */
-  function forkOf(w) {
-    if (w.role === 'trilateral') return w.leg?.fork ?? 0.3;
-    if (w.leg && w.arrived) return w.leg.kind === 'pick' ? 0.17 : w.leg.kind === 'drop' ? 0.02 : w.carrying ? 0.17 : 0.02;
-    return w.carrying ? 0.17 : 0.02;
-  }
-  const lateralOf = (w) => (w.leg && w.arrived ? (w.leg.lateral ?? 0) : 0);
+  // --- motor de tareas por tramos (compartido con eventSource.js; ver taskEngine.js) ---
+  const { stepWorker, forkOf, lateralOf } = createTaskEngine(nav);
 
   // Aproximacion en recta a un palet de playa, siempre en la direccion del camion (eje z), para que las horquillas
   // entren por el extremo del palet: desde el lado del muelle o desde la calle.
@@ -461,12 +388,22 @@ export function createDemoSource({ aisles, bays, levels }) {
   };
 
   // Violeta: descarga el camion y deja el palet en la playa de recepcion de ese muelle.
+  // Se prueban TODOS los muelles de descarga con camion, no solo el primero: la playa de uno puede estar llena
+  // mientras otro muelle tiene sitio de sobra.
   function unloadTask(w) {
-    const dock = docks.find((d) => d.kind === 'descarga' && d.truck?.state === 'docked' && d.truck.nextIdx >= 0 && d.truck.machines < 2);
+    let dock = null;
+    let slot = null;
+    for (const d of docks) {
+      if (d.kind !== 'descarga' || d.truck?.state !== 'docked' || d.truck.nextIdx < 0 || d.truck.machines >= 2) continue;
+      const s = recDepositSlot(playaOfDock.get(d.id));
+      if (s !== null) {
+        dock = d;
+        slot = s;
+        break;
+      }
+    }
     if (!dock) return null;
     const playa = playaOfDock.get(dock.id);
-    const slot = recDepositSlot(playa);
-    if (slot === null) return null;
     const t = dock.truck;
     const idx = t.nextIdx--;
     t.pending++;
@@ -521,7 +458,7 @@ export function createDemoSource({ aisles, bays, levels }) {
     const hold = addPallet({ loc: 'buf', where: buf.id, slot, label: p.label, item: p.item, hidden: true, reserved: true, alta: true });
     return [
       { label: `Retirando ${p.label} de la playa ${playaById.get(p.where).dock}`, kind: 'pick', standoff: 1.45, backoff: 2.4, points: fromStreet(p), wait: WORK, onEnd: () => { pallets.delete(p.id); w.carrying = true; } },
-      { label: `Llevando a la entrada derecha del pasillo ${aisleLetter(a)}`, kind: 'drop', standoff: 1.45, backoff: 2.4, points: toBuffer(hold), wait: WORK, onEnd: () => { hold.hidden = false; hold.reserved = false; w.carrying = false; } },
+      { label: `Llevando a la entrada derecha del pasillo ${aisleLetter(a, aisles)}`, kind: 'drop', standoff: 1.45, backoff: 2.4, points: toBuffer(hold), wait: WORK, onEnd: () => { hold.hidden = false; hold.reserved = false; w.carrying = false; } },
     ];
   }
 
@@ -546,7 +483,7 @@ export function createDemoSource({ aisles, bays, levels }) {
     const slot = desDepositSlot(target);
     p.reserved = true;
     const hold = addPallet({ loc: 'playa', where: target.id, slot, label: p.label, item: p.item, hidden: true, reserved: true, alta: true });
-    const aisle = aisleLetter(bufById.get(p.where).aisle);
+    const aisle = aisleLetter(bufById.get(p.where).aisle, aisles);
     return [
       { label: `Recogiendo pedido en la salida del pasillo ${aisle}`, kind: 'pick', standoff: 1.45, backoff: 2.4, points: toBuffer(p), wait: WORK, onEnd: () => { pallets.delete(p.id); w.carrying = true; } },
       { label: `Llevando pedido a la playa ${target.dock}`, kind: 'drop', standoff: 1.45, backoff: 2.4, points: fromStreet(hold), wait: WORK, onEnd: () => { hold.hidden = false; hold.reserved = false; w.carrying = false; } },
@@ -554,19 +491,28 @@ export function createDemoSource({ aisles, bays, levels }) {
   }
 
   // Azul: carga en el camion, uno a uno, los palets de la playa de su muelle (el pedido completo y se va).
+  // Se prueban TODOS los muelles de carga con camion: si la playa de uno esta vacia (aun sin pedidos preparados)
+  // se busca en otro en vez de quedarse parado.
   function loadTask(w) {
-    const dock = docks.find((d) => d.kind === 'carga' && d.truck?.state === 'docked' && d.truck.nextIdx < d.truck.capacity && d.truck.machines < 2);
-    if (!dock) return null;
-    const playa = playaOfDock.get(dock.id);
-    const list = inPlace('playa', playa.id);
+    let dock = null;
     let p = null;
-    for (let c = 0; c < PLAYA_COLS; c++) {
-      const col = list.filter((x) => colOf(x.slot) === c);
-      if (!col.length) continue;
-      const low = col.reduce((a, b) => (rowOf(a.slot) < rowOf(b.slot) ? a : b));
-      if (visible(low) && (!p || rowOf(low.slot) < rowOf(p.slot))) p = low;
+    for (const d of docks) {
+      if (d.kind !== 'carga' || d.truck?.state !== 'docked' || d.truck.nextIdx >= d.truck.capacity || d.truck.machines >= 2) continue;
+      const list = inPlace('playa', playaOfDock.get(d.id).id);
+      let best = null;
+      for (let c = 0; c < PLAYA_COLS; c++) {
+        const col = list.filter((x) => colOf(x.slot) === c);
+        if (!col.length) continue;
+        const low = col.reduce((a, b) => (rowOf(a.slot) < rowOf(b.slot) ? a : b));
+        if (visible(low) && (!best || rowOf(low.slot) < rowOf(best.slot))) best = low;
+      }
+      if (best) {
+        dock = d;
+        p = best;
+        break;
+      }
     }
-    if (!p) return null;
+    if (!dock) return null;
     const t = dock.truck;
     const idx = t.nextIdx++;
     t.pending++;
@@ -579,68 +525,135 @@ export function createDemoSource({ aisles, bays, levels }) {
     ];
   }
 
-  // Naranja: trilateral de un pasillo. Siempre mira hacia el fondo; avanza y retrocede sin salir del pasillo.
-  // Sube las horquillas hasta el nivel de la ubicacion y las gira hacia el lado del rack (derecha -x, izquierda +x).
+  // Naranja: trilateral. Hay una por pasillo de estanteria, pero solo TRILATERAL_COUNT maquinas reales: el
+  // pool se reparte entre los pasillos con trabajo pendiente. Dentro de un pasillo nunca sale de el, siempre
+  // mira hacia el fondo, y sube las horquillas al nivel girandolas hacia el lado del rack (derecha -x, izquierda +x).
+  // Si su pasillo se queda sin nada que hacer, va a otro pasillo libre que si tenga trabajo, viajando por la
+  // calle segura (igual que el resto de operarios) entre la salida de uno y la entrada del otro.
   const MOUTH = RACK_Z0 - 0.75;
-  function trilateralTask(a) {
-    return (w) => {
-      const right = bufOf(a, 'right');
-      const left = bufOf(a, 'left');
-      const inbound = inPlace('buf', right.id).filter(visible).sort((x, y) => x.slot - y.slot)[0];
-      const free = freeByAisle.get(a) ?? [];
-      const outCount = [...pallets.values()].filter((p) => p.loc === 'buf' && p.where.endsWith('I')).length;
-      const orderOk = freeBufSlot(left) !== null && totalIn(desPlayas) + outCount < capacityOf(desPlayas) * 0.4;
-      const src = orderOk ? pick(occupiedByAisle.get(a) ?? [null]) : null;
-      const doStore = inbound && free.length > 0 && (!src || Math.random() < 0.6);
-      const x = aisleX(a);
+  const TRILATERAL_COUNT = 9;
+  const trilateralOwner = new Map(); // indice de pasillo -> id de la trilateral que lo ocupa ahora mismo
 
-      if (doStore) {
-        const target = pick(free);
-        inbound.reserved = true;
-        reservedPositions.add(target.id);
-        const { item } = inbound;
-        const meta = { qty: inbound.qty, lot: inbound.lot };
-        const bz = bayZ(target.bay);
-        const fy = target.level * LEVEL_H + 0.07;
-        return [
-          { label: 'Volviendo a la entrada del pasillo', fork: 0.35, points: [{ x, z: MOUTH, rev: MOUTH < w.z }] },
-          { label: 'Tomando palet por el lado derecho', kind: 'pick', fork: 0.35, lateral: -1, points: [], wait: WORK, onEnd: () => { pallets.delete(inbound.id); w.carrying = true; } },
-          { label: `Subiendo a ${target.id}`, fork: fy, points: [{ x, z: bz }] },
-          { label: `Guardando en ${target.id}`, kind: 'drop', fork: fy, lateral: target.side ? 1 : -1, points: [], wait: WORK, onEnd: () => { reservedPositions.delete(target.id); fill(target, 'occupied', item, meta); touch(target); w.carrying = false; } },
-        ];
-      }
+  function aisleHasWork(a) {
+    const right = bufOf(a, 'right');
+    const left = bufOf(a, 'left');
+    const inbound = inPlace('buf', right.id).some(visible);
+    const free = (freeByAisle.get(a) ?? []).length > 0;
+    const outCount = [...pallets.values()].filter((p) => p.loc === 'buf' && p.where.endsWith('I')).length;
+    const orderOk = freeBufSlot(left) !== null && totalIn(desPlayas) + outCount < capacityOf(desPlayas) * 0.4;
+    const hasStock = (occupiedByAisle.get(a) ?? []).length > 0;
+    return (inbound && free) || (orderOk && hasStock);
+  }
 
-      if (src) {
-        reservedPositions.add(src.id);
-        const slot = freeBufSlot(left);
-        const hold = addPallet({ loc: 'buf', where: left.id, slot, label: `PED-${palletSeq}`, item: { sku: src.sku, desc: src.desc, client: src.client, rot: src.rot, abc: src.abc }, hidden: true, reserved: true, alta: true });
-        hold.qty = src.qty;
-        hold.lot = src.lot;
-        const bz = bayZ(src.bay);
-        const fy = src.level * LEVEL_H + 0.07;
-        return [
-          { label: `Hacia ${src.id} (pedido)`, fork: fy, points: [{ x, z: bz, rev: bz < w.z }] },
-          { label: `Sacando palet de ${src.id}`, kind: 'pick', fork: fy, lateral: src.side ? 1 : -1, points: [], wait: WORK, onEnd: () => { fill(src, 'free'); reservedPositions.delete(src.id); touch(src); w.carrying = true; } },
-          { label: 'Llevando pedido a la salida izquierda', fork: 0.35, points: [{ x, z: MOUTH, rev: true }] },
-          { label: 'Dejando pedido en la salida izquierda', kind: 'drop', fork: 0.35, lateral: 1, points: [], wait: WORK, onEnd: () => { hold.hidden = false; hold.reserved = false; w.carrying = false; } },
-        ];
+  function trilateralTask(w) {
+    const a = w.aisle;
+    if (!aisleHasWork(a)) {
+      // Si no hay nada mejor que hacer en otro pasillo, me quedo donde estoy: sigo siendo el dueño de este
+      // pasillo mientras no me vaya de verdad (si no, otra trilateral podria "ocuparlo" sin que yo me haya
+      // movido fisicamente de ahi, y dos maquinas acabarian compartiendo el mismo pasillo estrecho).
+      const options = [];
+      for (let i = 0; i < aisles; i++) if (i !== a && !trilateralOwner.has(i) && aisleHasWork(i)) options.push(i);
+      if (!options.length) return null;
+      const next = options.sort((x, y) => Math.abs(aisleX(x) - w.x) - Math.abs(aisleX(y) - w.x))[0];
+      trilateralOwner.delete(a);
+      trilateralOwner.set(next, w.id);
+      w.aisle = next;
+      // El tramo final SIEMPRE llega recto por el eje del nuevo pasillo (sin "nav"), para que al entrar ya
+      // mire exactamente hacia el fondo y no en diagonal (como quedaria si el ultimo tramo del routing A*
+      // no fuera perfectamente perpendicular a la pared de racks).
+      return [
+        { label: 'Volviendo a la entrada del pasillo', fork: 0.35, points: [{ x: w.x, z: MOUTH, rev: MOUTH < w.z }] },
+        { label: `Cambiando al pasillo ${aisleLetter(next, aisles)}`, fork: 0.35, points: [{ nav: true, x: aisleX(next), z: MOUTH - 1.5 }, { x: aisleX(next), z: MOUTH }] },
+      ];
+    }
+
+    const right = bufOf(a, 'right');
+    const left = bufOf(a, 'left');
+    const inbound = inPlace('buf', right.id).filter(visible).sort((x, y) => x.slot - y.slot)[0];
+    const free = freeByAisle.get(a) ?? [];
+    const outCount = [...pallets.values()].filter((p) => p.loc === 'buf' && p.where.endsWith('I')).length;
+    const orderOk = freeBufSlot(left) !== null && totalIn(desPlayas) + outCount < capacityOf(desPlayas) * 0.4;
+    const src = orderOk ? pick(occupiedByAisle.get(a) ?? [null]) : null;
+    const doStore = inbound && free.length > 0 && (!src || Math.random() < 0.6);
+    const x = aisleX(a);
+
+    if (doStore) {
+      const target = pick(free);
+      inbound.reserved = true;
+      reservedPositions.add(target.id);
+      const { item } = inbound;
+      const meta = { qty: inbound.qty, lot: inbound.lot };
+      const bz = bayZ(target.bay);
+      const fy = target.level * LEVEL_H + 0.07;
+      return [
+        { label: 'Volviendo a la entrada del pasillo', fork: 0.35, points: [{ x, z: MOUTH, rev: MOUTH < w.z }] },
+        { label: 'Tomando palet por el lado derecho', kind: 'pick', fork: 0.35, lateral: -1, points: [], wait: WORK, onEnd: () => { pallets.delete(inbound.id); w.carrying = true; } },
+        { label: `Subiendo a ${target.id}`, fork: fy, points: [{ x, z: bz }] },
+        { label: `Guardando en ${target.id}`, kind: 'drop', fork: fy, lateral: target.side ? 1 : -1, points: [], wait: WORK, onEnd: () => { reservedPositions.delete(target.id); fill(target, 'occupied', item, meta); touch(target); w.carrying = false; } },
+      ];
+    }
+
+    if (src) {
+      reservedPositions.add(src.id);
+      const slot = freeBufSlot(left);
+      const hold = addPallet({ loc: 'buf', where: left.id, slot, label: `PED-${palletSeq}`, item: { sku: src.sku, desc: src.desc, client: src.client, rot: src.rot, abc: src.abc }, hidden: true, reserved: true, alta: true });
+      hold.qty = src.qty;
+      hold.lot = src.lot;
+      const bz = bayZ(src.bay);
+      const fy = src.level * LEVEL_H + 0.07;
+      return [
+        { label: `Hacia ${src.id} (pedido)`, fork: fy, points: [{ x, z: bz, rev: bz < w.z }] },
+        { label: `Sacando palet de ${src.id}`, kind: 'pick', fork: fy, lateral: src.side ? 1 : -1, points: [], wait: WORK, onEnd: () => { fill(src, 'free'); reservedPositions.delete(src.id); touch(src); w.carrying = true; } },
+        { label: 'Llevando pedido a la salida izquierda', fork: 0.35, points: [{ x, z: MOUTH, rev: true }] },
+        { label: 'Dejando pedido en la salida izquierda', kind: 'drop', fork: 0.35, lateral: 1, points: [], wait: WORK, onEnd: () => { hold.hidden = false; hold.reserved = false; w.carrying = false; } },
+      ];
+    }
+    return null;
+  }
+
+  // Transpaleta electrica generica: un mismo operario carga camiones, descarga camiones, lleva palets de la playa
+  // de recepcion a la entrada del pasillo y lleva pedidos de la salida del pasillo a la playa de despacho, segun
+  // lo que haga falta en cada momento. Su color (y su codigo en la insignia) cambia con la tarea que este haciendo.
+  function haulTask(w) {
+    const tasks = [
+      ['unloader', unloadTask],
+      ['loader', loadTask],
+      ['putaway', putawayMoveTask],
+      ['orderPicker', orderMoveTask],
+    ];
+    for (let i = tasks.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [tasks[i], tasks[j]] = [tasks[j], tasks[i]];
+    }
+    for (const [role, fn] of tasks) {
+      const legs = fn(w);
+      if (legs) {
+        w.role = role;
+        return legs;
       }
-      return null;
-    };
+    }
+    return null;
   }
 
   // --- plantilla de trabajadores ---
-  const mk = (id, name, role, x, z, speed, assign) => ({ id, name, role, x, z, heading: 0, action: 'Esperando', carrying: false, path: [], legs: [], leg: null, arrived: false, wait: 0, speed, assign });
+  const mk = mkWorker;
   const span = Math.max(0, aisles - 1) * 4.5;
   const spread = (i, n) => (span * (i + 0.5)) / n;
   const yStart = 7.3;
+  // Las trilaterales arrancan repartidas (no las 9 en el mismo extremo) y reclaman su pasillo inicial.
+  const trilateralCount = Math.min(TRILATERAL_COUNT, aisles);
+  const trilaterals = Array.from({ length: trilateralCount }, (_, i) => {
+    const initialAisle = Math.min(aisles - 1, Math.floor(((i + 0.5) * aisles) / trilateralCount));
+    const w = mk(`T-${i + 1}`, `Trilateral ${i + 1}`, 'trilateral', aisleX(initialAisle), MOUTH, 4, trilateralTask);
+    w.aisle = initialAisle;
+    trilateralOwner.set(initialAisle, w.id);
+    return w;
+  });
+
   const workers = [
-    ...Array.from({ length: 5 }, (_, i) => mk(`C-${i + 1}`, `Carga ${i + 1}`, 'loader', spread(i + 5, 10), yStart, 3.4, loadTask)),
-    ...Array.from({ length: 5 }, (_, i) => mk(`D-${i + 1}`, `Descarga ${i + 1}`, 'unloader', spread(i, 10), yStart, 3.4, unloadTask)),
-    ...Array.from({ length: 6 }, (_, i) => mk(`P-${i + 1}`, `Pedidos ${i + 1}`, 'orderPicker', spread(i + 2, 10), yStart, 3.4, orderMoveTask)),
-    ...Array.from({ length: 6 }, (_, i) => mk(`U-${i + 1}`, `Ubicacion ${i + 1}`, 'putaway', spread(i + 1, 10), yStart, 3.4, putawayMoveTask)),
+    ...Array.from({ length: 5 }, (_, i) => mk(`H-${i + 1}`, `Operario ${i + 1}`, 'putaway', spread(i, 5), yStart, 3.4, haulTask)),
     mk('R-1', 'Recepcion 1', 'receiver', recPlayas[0].x + 4, yStart, 2.2, receiveTask),
-    ...Array.from({ length: aisles }, (_, a) => mk(`T-${a + 1}`, `Trilateral ${aisleLetter(a)}`, 'trilateral', aisleX(a), MOUTH, 4, trilateralTask(a))),
+    ...trilaterals,
   ];
 
   const palletKind = (p) => (p.loc === 'playa' ? (playaById.get(p.where).kind === 'recepcion' ? 'rec' : 'des') : p.where.endsWith('D') ? 'in' : 'out');
@@ -656,9 +669,9 @@ export function createDemoSource({ aisles, bays, levels }) {
       trucks: trucks.map((t) => ({
         id: t.id, plate: t.plate, kind: t.kind, dock: t.dock, stall: t.stall, x: round(t.x), z: round(t.z),
         rot: round(t.heading + Math.PI), state: t.state, capacity: t.capacity, loaded: t.kind === 'carga' ? t.inside.size : t.capacity - t.inside.size,
-        remaining: t.kind === 'descarga' ? t.inside.size : t.capacity - t.inside.size, inside: [...t.inside],
+        remaining: t.kind === 'descarga' ? t.inside.size : t.capacity - t.inside.size, inside: [...t.inside], time: round(t.time),
       })),
-      pallets: [...pallets.values()].filter((p) => !p.hidden).map((p) => ({ id: p.id, kind: palletKind(p), where: p.where, x: round(p.x), z: round(p.z), label: p.label, alta: p.alta })),
+      pallets: [...pallets.values()].filter((p) => !p.hidden).map((p) => ({ id: p.id, kind: palletKind(p), where: p.where, slot: p.slot, x: round(p.x), z: round(p.z), label: p.label, alta: p.alta })),
     }),
     getOps: () => ({
       trucksDocked: trucks.filter((t) => t.state === 'docked').length,

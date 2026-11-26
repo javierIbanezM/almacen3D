@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createNav, buildFrontLayout, aisleX, bayZ, MOUTH_Z, TRUCK_Z, TRUCK_LEN, truckSlotXZ, DOCK_WALL_Z, RACK_Z0, SIDE_OFF, BUF_PITCH } from '../src/models/world.js';
-import { createDemoSource } from '../src/models/sources/demoSource.js';
+import { createNav, buildFrontLayout, aisleX, bayZ, MOUTH_Z, TRUCK_Z, TRUCK_LEN, truckSlotXZ, DOCK_WALL_Z, RACK_Z0, SIDE_OFF, BUF_PITCH, AISLE_GAP } from '../src/models/world.js';
+import { TRUCK_TIMEOUT, createDemoSource } from '../src/models/sources/demoSource.js';
 
 const aisles = 8;
 const bays = 24;
@@ -58,11 +58,59 @@ test('cada muelle tiene su playa de 33 palets en vertical, alineada con el camio
     assert.equal(p.kind, dock.kind === 'descarga' ? 'recepcion' : 'despacho');
   }
   assert.equal(front.buffers.length, aisles * 2);
-  const split = Math.ceil(front.docks.length / 2);
-  assert.ok(front.docks.slice(0, split).every((d) => d.kind === 'descarga'));
-  assert.ok(front.docks.slice(split).every((d) => d.kind === 'carga'));
+  assert.ok(front.docks.filter((d) => d.kind === 'descarga').every((d) => d.num <= 9));
+  assert.ok(front.docks.filter((d) => d.kind === 'carga').every((d) => d.num >= 10));
+  assert.equal(front.docks.filter((d) => d.kind === 'descarga').length, 5);
   assert.equal(TRUCK_LEN, 13.6);
   assert.equal(truckSlotXZ(0, 32).z > truckSlotXZ(0, 0).z, true, 'la fila 0 es la del fondo');
+});
+
+test('10 muelles reales M5..M14 y playas 201..210, con el numero mas bajo en el extremo del pasillo A', () => {
+  assert.equal(front.docks.length, 10, 'solo 10 puertas de muelle');
+  const nums = front.docks.map((d) => d.num).sort((a, b) => a - b);
+  assert.deepEqual(nums, Array.from({ length: 10 }, (_, i) => i + 5));
+  const playaIds = front.playas.map((p) => Number(p.id)).sort((a, b) => a - b);
+  assert.deepEqual(playaIds, Array.from({ length: 10 }, (_, i) => 201 + i));
+  // M5/201 esta en el extremo de mayor x (el mismo extremo que el pasillo A, ver aisleLetter en domain.js).
+  const byNum = new Map(front.docks.map((d) => [d.num, d]));
+  const maxX = Math.max(...front.docks.map((d) => d.x));
+  const minX = Math.min(...front.docks.map((d) => d.x));
+  assert.ok(Math.abs(byNum.get(5).x - maxX) < 0.01, 'M5 esta en el extremo de mayor x');
+  assert.ok(Math.abs(byNum.get(14).x - minX) < 0.01, 'M14 esta en el extremo de mayor x opuesto');
+  const playaByNum = new Map(front.playas.map((p) => [Number(p.id), front.docks.find((d) => d.id === p.dock)]));
+  assert.equal(playaByNum.get(201), byNum.get(5), 'la playa 201 es la del muelle M5');
+  assert.equal(playaByNum.get(210), byNum.get(14), 'la playa 210 es la del muelle M14');
+});
+
+test('las playas y las zonas de entrada/salida de pasillo son mercancia: una ruta que no va ahi las rodea', () => {
+  // Con 20 pasillos hay hueco real entre muelles (ver minGap en createNav), asi que aqui si se bloquean.
+  const f = buildFrontLayout(20, 24);
+  const n = createNav(f, 20, 24);
+  const playa = f.playas[4];
+  // Cruza de un lado a otro de esa playa sin ser su origen ni su destino: debe rodearla, no atravesarla.
+  const path = n.path({ x: playa.x - 3, z: playa.z + playa.d / 2 }, { x: playa.x + playa.w + 3, z: playa.z + playa.d / 2 });
+  assertClear(path, n);
+  const insidePlaya = (x, z) => x > playa.x && x < playa.x + playa.w && z > playa.z && z < playa.z + playa.d;
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1];
+    const b = path[i];
+    const steps = Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / 0.2);
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      assert.ok(!insidePlaya(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t), 'la ruta atraviesa la playa en vez de rodearla');
+    }
+  }
+});
+
+test('hay un pilar cada 2 muelles, exactamente entre 202-203, 204-205, 206-207 y 208-209', () => {
+  assert.equal(front.pillars.length, 4);
+  const xOfPlaya = new Map(front.playas.map((p) => [Number(p.id), front.docks.find((d) => d.id === p.dock).x]));
+  const expectedPairs = [[202, 203], [204, 205], [206, 207], [208, 209]];
+  const pillarXs = front.pillars.map((p) => p.x).sort((a, b) => a - b);
+  const expectedXs = expectedPairs.map(([a, b]) => (xOfPlaya.get(a) + xOfPlaya.get(b)) / 2).sort((a, b) => a - b);
+  for (let i = 0; i < 4; i++) assert.ok(Math.abs(pillarXs[i] - expectedXs[i]) < 0.01, `pilar ${i} no coincide (${pillarXs[i]} vs ${expectedXs[i]})`);
+  // Los pilares son obstaculos solidos: nadie puede cruzarlos caminando.
+  for (const p of front.pillars) assert.equal(nav.isWalkable(p.x, p.z), false, `el pilar en x=${p.x} deberia bloquear el paso`);
 });
 
 test('escala completa (34 racks x 66 bahias): rutas validas y zona de bultos solida', () => {
@@ -71,7 +119,7 @@ test('escala completa (34 racks x 66 bahias): rutas validas y zona de bultos sol
   const path = n.path({ x: aisleX(1), z: 8 }, { x: aisleX(15), z: 8 });
   assertClear(path, n);
   assert.equal(n.isWalkable((f.bulk.x0 + f.bulk.x1) / 2, (f.bulk.z0 + f.bulk.z1) / 2), false);
-  assert.ok(f.docks.length >= 12);
+  assert.equal(f.docks.length, 10, 'los 10 muelles son fijos, independientes del numero de pasillos');
 });
 
 test('simulacion: reglas de movimiento reales', async () => {
@@ -87,10 +135,16 @@ test('simulacion: reglas de movimiento reales', async () => {
 
     for (const w of e.workers) {
       if (w.role === 'trilateral') {
-        const aisle = Number(w.id.split('-')[1]) - 1;
-        assert.ok(Math.abs(w.x - aisleX(aisle)) < 0.01, `${w.name} salio de su pasillo (x=${w.x})`);
-        assert.ok(w.z >= RACK_Z0 - 0.8, `${w.name} salio por la entrada del pasillo (z=${w.z})`);
-        assert.ok(Math.abs(Math.sin(w.heading)) < 0.01 && Math.cos(w.heading) > 0.99, `${w.name} no mira hacia el fondo (heading=${w.heading})`);
+        if (w.z >= RACK_Z0 - 1) {
+          // Trabajando dentro de un pasillo: su x cae justo en el eje de ALGUN pasillo y mira hacia el fondo.
+          const aisle = Math.round(w.x / AISLE_GAP);
+          assert.ok(Math.abs(w.x - aisleX(aisle)) < 0.01, `${w.name} no esta en el eje de un pasillo (x=${w.x})`);
+          assert.ok(Math.abs(Math.sin(w.heading)) < 0.01 && Math.cos(w.heading) > 0.99, `${w.name} no mira hacia el fondo (heading=${w.heading})`);
+        } else {
+          // En transito entre pasillos (pool compartido, ver TRILATERAL_COUNT): va por la calle segura, como
+          // cualquier otro operario, y tampoco puede chocar con un rack ni con la pila de bultos.
+          assert.ok(!src.nav.inObstacle(w.x, w.z, 0.2), `${w.name} (en transito entre pasillos) choca con un obstaculo (${w.x}, ${w.z}) tick ${i}`);
+        }
       } else if (w.z > -13) {
         assert.ok(!src.nav.inObstacle(w.x, w.z, 0.2), `${w.name} choca con un rack o con un pasillo (${w.x}, ${w.z}) tick ${i}`);
       }
@@ -115,12 +169,34 @@ test('simulacion: reglas de movimiento reales', async () => {
   assert.ok(reversedOut > 0, 'alguna maquina salio de un camion marcha atras mirando al interior');
 });
 
+test('solo hay 9 trilaterales para 20 pasillos; se reparten entre los pasillos con trabajo y ninguna se duplica', async () => {
+  const src = createDemoSource({ aisles: 20, bays: 24, levels: 5 });
+  const trilaterals = () => src.getEntities().workers.filter((w) => w.role === 'trilateral');
+  assert.equal(trilaterals().length, 9, 'solo debe haber 9 maquinas trilaterales');
+
+  const seenAisles = new Set();
+  for (let i = 0; i < 400; i++) {
+    await src.poll();
+    const ws = trilaterals().filter((w) => w.z >= RACK_Z0 - 1);
+    const aisleOf = new Map();
+    for (const w of ws) {
+      const a = Math.round(w.x / AISLE_GAP);
+      seenAisles.add(a);
+      assert.ok(!aisleOf.has(a), `dos trilaterales a la vez en el pasillo ${a}`);
+      aisleOf.set(a, w.id);
+    }
+  }
+  assert.ok(seenAisles.size > 9, 'con el tiempo las trilaterales deben visitar mas pasillos de los que hay maquinas');
+});
+
 test('simulacion: capacidades (33 por playa, 6 por zona) y palets visibles dentro del camion', async () => {
   const src = createDemoSource({ aisles: 4, bays: 12, levels: 4 });
   let sawInside = 0;
   let sawComplete = false;
   const sizes = new Set();
-  for (let i = 0; i < 600; i++) {
+  // Con solo 5 operarios compartidos (en vez de uno dedicado por tarea) un camion tarda mas en completarse;
+  // se le da tiempo de sobra (1800 s simulados) para no depender de la suerte en el reparto de tareas.
+  for (let i = 0; i < 1800; i++) {
     await src.poll();
     const e = src.getEntities();
     const perPlaya = new Map();
@@ -138,8 +214,9 @@ test('simulacion: capacidades (33 por playa, 6 por zona) y palets visibles dentr
       assert.ok(t.inside.every((s) => s >= 0 && s < t.capacity));
       if (t.state === 'docked' && t.inside.length > 0) sawInside++;
       if (t.kind === 'carga' && t.state === 'leaving') {
-        assert.equal(t.inside.length, t.capacity, 'un camion de carga solo se va con su pedido completo');
-        sawComplete = true;
+        const full = t.inside.length === t.capacity;
+        assert.ok(full || t.time >= TRUCK_TIMEOUT, 'un camion de carga solo se va antes de completar su pedido si agoto su plazo de espera');
+        if (full) sawComplete = true;
       }
       if (t.kind === 'descarga' && t.state === 'leaving') assert.equal(t.inside.length, 0, 'un camion de descarga se va vacio');
     }

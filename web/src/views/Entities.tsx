@@ -3,20 +3,31 @@ import { useFrame } from '@react-three/fiber'
 import { Tag } from './Tag'
 import * as THREE from 'three'
 import { RACK_Z0, SIDE_OFF, aisleX, bayZ } from '../models/geometry'
-import type { Dock, Layout, PalletItem, Playa } from '../models/types'
+import type { Dock, Layout, PalletItem, Pillar, Playa } from '../models/types'
 import { PalletLoad } from './Vehicles'
+
+const YELLOW = '#eab308'
 
 const WALL_H = 3.2
 export const BUF_SLOTS = 6
 export const BUF_PITCH = 1.3
 
 /** Pared de muelles con una puerta abierta por muelle. */
-export function Front({ layout }: { layout: Layout }) {
-  const { docks, playas } = layout
+export function Front({ layout, pallets }: { layout: Layout; pallets: PalletItem[] }) {
+  const { docks, playas, pillars } = layout
   if (docks.length === 0) return null
   const x0 = layout.building?.x0 ?? Math.min(...docks.map((d) => d.x)) - 5
   const x1 = layout.building?.x1 ?? Math.max(...docks.map((d) => d.x)) + 5
   const wallZ = docks[0].z
+  const byPlaya = useMemo(() => {
+    const m = new Map<string, PalletItem[]>()
+    for (const p of pallets) {
+      if (p.kind !== 'rec' || !p.alta) continue
+      if (!m.has(p.where)) m.set(p.where, [])
+      m.get(p.where)!.push(p)
+    }
+    return m
+  }, [pallets])
   return (
     <>
       <mesh position={[(x0 + x1) / 2, WALL_H / 2, wallZ + 0.2]}>
@@ -27,9 +38,33 @@ export function Front({ layout }: { layout: Layout }) {
         <DockDoor key={d.id} dock={d} />
       ))}
       {playas.map((p) => (
-        <PlayaFloor key={p.id} playa={p} />
+        <PlayaFloor key={p.id} playa={p} received={byPlaya.get(p.id)} />
+      ))}
+      {(pillars ?? []).map((p) => (
+        <DockPillar key={p.id} pillar={p} />
       ))}
     </>
+  )
+}
+
+/** Pilar de la marquesina de muelles, entre dos puertas. Es un obstaculo real (ver world.js: createNav). */
+function DockPillar({ pillar }: { pillar: Pillar }) {
+  const h = WALL_H + 1.6
+  return (
+    <group position={[pillar.x, 0, pillar.z]}>
+      <mesh position={[0, h / 2, 0]}>
+        <boxGeometry args={[0.55, h, 0.55]} />
+        <meshStandardMaterial color="#475569" roughness={0.8} />
+      </mesh>
+      <mesh position={[0, 0.9, 0]}>
+        <boxGeometry args={[0.6, 0.35, 0.6]} />
+        <meshStandardMaterial color="#facc15" roughness={0.7} />
+      </mesh>
+      <mesh position={[0, 0.05, 0]}>
+        <boxGeometry args={[0.75, 0.1, 0.75]} />
+        <meshStandardMaterial color="#1f2937" />
+      </mesh>
+    </group>
   )
 }
 
@@ -54,9 +89,14 @@ function DockDoor({ dock }: { dock: Dock }) {
   )
 }
 
-/** Playa delimitada de 33 huecos (11 x 3), con cada hueco marcado en el suelo. */
-function PlayaFloor({ playa }: { playa: Playa }) {
+/**
+ * Playa delimitada de 33 huecos (11 x 3), con cada hueco marcado en el suelo. En una playa de recepcion, el
+ * hueco de un palet ya "dado de alta" se pinta de amarillo: asi el operario que lleva a la entrada del pasillo
+ * sabe que ese palet ya esta listo para recoger.
+ */
+function PlayaFloor({ playa, received }: { playa: Playa; received?: PalletItem[] }) {
   const color = playa.kind === 'recepcion' ? '#2563eb' : '#16a34a'
+  const receivedSlots = useMemo(() => new Set((received ?? []).map((p) => p.slot)), [received])
   const slots = useMemo(() => {
     const out: { x: number; z: number }[] = []
     const cw = playa.w / playa.cols
@@ -76,12 +116,15 @@ function PlayaFloor({ playa }: { playa: Playa }) {
         <edgesGeometry args={[new THREE.PlaneGeometry(playa.w, playa.d)]} />
         <lineBasicMaterial color={color} />
       </lineSegments>
-      {slots.map((s, i) => (
-        <lineSegments key={i} position={[s.x, 0.005, s.z]} rotation-x={-Math.PI / 2}>
-          <edgesGeometry args={[new THREE.PlaneGeometry(cw * 0.88, Math.min(ch * 0.9, 1.25))]} />
-          <lineBasicMaterial color={color} transparent opacity={0.55} />
-        </lineSegments>
-      ))}
+      {slots.map((s, i) => {
+        const isReceived = receivedSlots.has(i)
+        return (
+          <lineSegments key={i} position={[s.x, isReceived ? 0.006 : 0.005, s.z]} rotation-x={-Math.PI / 2}>
+            <edgesGeometry args={[new THREE.PlaneGeometry(cw * 0.88, Math.min(ch * 0.9, 1.25))]} />
+            <lineBasicMaterial color={isReceived ? YELLOW : color} transparent opacity={isReceived ? 0.9 : 0.55} />
+          </lineSegments>
+        )
+      })}
       <Tag position={[0, 0.2, playa.d / 2 + 0.7]}>
         <div className="tag" style={{ borderColor: color }}>{playa.name} · 33 palets</div>
       </Tag>
@@ -90,7 +133,7 @@ function PlayaFloor({ playa }: { playa: Playa }) {
 }
 
 /**
- * Zonas delimitadas a la entrada de cada pasillo: entrada derecha (rojo, 6 palets), salida izquierda (verde, 6 palets)
+ * Zonas delimitadas a la entrada de cada pasillo: salida derecha (rojo, 6 palets), entrada izquierda (verde, 6 palets)
  * y el carril de la trilateral (naranja) dentro del pasillo.
  */
 export function AisleZones({ layout }: { layout: Layout }) {
@@ -128,10 +171,10 @@ export function AisleZones({ layout }: { layout: Layout }) {
         )
       })}
       <Tag position={[aisleX(0) - SIDE_OFF, 1.6, RACK_Z0 - 9.2]}>
-        <div className="tag" style={{ borderColor: '#ef4444' }}>Entrada pasillo (dcha.) · 6 palets</div>
+        <div className="tag" style={{ borderColor: '#ef4444' }}>Salida pasillo (dcha.) · 6 palets</div>
       </Tag>
       <Tag position={[aisleX(0) + SIDE_OFF + 1.4, 1.6, RACK_Z0 - 9.2]}>
-        <div className="tag" style={{ borderColor: '#22c55e' }}>Salida pasillo (izq.) · 6 palets</div>
+        <div className="tag" style={{ borderColor: '#22c55e' }}>Entrada pasillo (izq.) · 6 palets</div>
       </Tag>
     </>
   )
@@ -150,18 +193,6 @@ function PalletModel({ pallet }: { pallet: PalletItem }) {
   return (
     <group ref={g} position={start}>
       <PalletLoad seed={pallet.id} h={0.85} lite />
-      {pallet.kind === 'rec' && pallet.alta && (
-        <group position={[0.5, 0.125, 0.55]}>
-          <mesh position={[0, 0.5, 0]}>
-            <cylinderGeometry args={[0.012, 0.012, 1, 6]} />
-            <meshStandardMaterial color="#9ca3af" />
-          </mesh>
-          <mesh position={[0.12, 0.9, 0]}>
-            <boxGeometry args={[0.24, 0.14, 0.01]} />
-            <meshStandardMaterial color="#22c55e" emissive="#16a34a" emissiveIntensity={0.5} />
-          </mesh>
-        </group>
-      )}
     </group>
   )
 }

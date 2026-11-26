@@ -30,6 +30,10 @@ interface SceneProps {
 
 const tmp = new THREE.Object3D()
 const BLACK = new THREE.Color('#000000')
+// Reutilizados por el raycast propio de Boxes (no reentrante): evita asignar en cada evento de puntero.
+const rayRackBox = new THREE.Box3()
+const rayBox = new THREE.Box3()
+const rayPoint = new THREE.Vector3()
 
 function Racks({ layout }: { layout: Layout }) {
   const posts = useRef<THREE.InstancedMesh>(null)
@@ -195,28 +199,27 @@ function Boxes({ positions, filter, colorCtx, lightEmpty, onSelect, onHover }: B
   posRef.current = positions
 
   // Raycast propio: con ~57.000 ubicaciones el de three.js (que recorre todas las instancias) haria lento el raton.
+  // rackBox/box/point se reutilizan entre llamadas (el raycast no es reentrante) para no asignar en cada
+  // evento de puntero, que puede dispararse muy seguido mientras el raton se mueve sobre la escena.
   const raycast = useCallback(
     (raycaster: THREE.Raycaster, intersects: THREE.Intersection[]) => {
       const mesh = loads.current
       if (!mesh) return
       const ray = raycaster.ray
-      const rackBox = new THREE.Box3()
-      const box = new THREE.Box3()
-      const point = new THREE.Vector3()
       let best: THREE.Intersection | null = null
       for (const r of racks) {
-        rackBox.min.set(r.cx - 0.65, 0, bayZ(0) - 0.5)
-        rackBox.max.set(r.cx + 0.65, (r.maxLevel + 1) * LEVEL_H + 0.4, bayZ(r.maxBay) + 0.5)
-        if (!ray.intersectsBox(rackBox)) continue
+        rayRackBox.min.set(r.cx - 0.65, 0, bayZ(0) - 0.5)
+        rayRackBox.max.set(r.cx + 0.65, (r.maxLevel + 1) * LEVEL_H + 0.4, bayZ(r.maxBay) + 0.5)
+        if (!ray.intersectsBox(rayRackBox)) continue
         for (const i of r.idx) {
           if (!visible.current[i]) continue
           const [x, y, z] = slotPosition(posRef.current[i])
-          box.min.set(x - 0.57, y - 0.31, z - 0.38)
-          box.max.set(x + 0.57, y + 0.42, z + 0.38)
-          if (!ray.intersectBox(box, point)) continue
-          const d = ray.origin.distanceTo(point)
+          rayBox.min.set(x - 0.57, y - 0.31, z - 0.38)
+          rayBox.max.set(x + 0.57, y + 0.42, z + 0.38)
+          if (!ray.intersectBox(rayBox, rayPoint)) continue
+          const d = ray.origin.distanceTo(rayPoint)
           if (d < raycaster.near || d > raycaster.far || (best && d >= best.distance)) continue
-          best = { distance: d, point: point.clone(), object: mesh, instanceId: i }
+          best = { distance: d, point: rayPoint.clone(), object: mesh, instanceId: i }
         }
       }
       if (best) intersects.push(best)
@@ -313,7 +316,7 @@ export function Scene(props: SceneProps) {
   const center = useMemo<[number, number, number]>(() => [cx, 1, cz], [cx, cz])
 
   return (
-    <Canvas camera={{ position: initial.cam, fov: 50, far: 900 }} dpr={[1, 2]}>
+    <Canvas camera={{ position: initial.cam, fov: 50, far: 900 }} dpr={[1, 1.5]}>
       <color attach="background" args={['#0a1118']} />
       <fog attach="fog" args={['#0a1118', size * 2.2, size * 6]} />
       <ambientLight intensity={0.85} />
@@ -321,7 +324,7 @@ export function Scene(props: SceneProps) {
 
       <Environment layout={layout} />
       <Racks layout={layout} />
-      <Front layout={layout} />
+      <Front layout={layout} pallets={entities.pallets} />
       <Boxes positions={positions} filter={filter} colorCtx={colorCtx} lightEmpty={lightEmpty} onSelect={onSelect} onHover={onHover} />
       <AisleZones layout={layout} />
       <Pallets pallets={entities.pallets} />
@@ -331,7 +334,7 @@ export function Scene(props: SceneProps) {
       {entities.workers
         .filter((w) => showCranes || w.role !== 'trilateral')
         .map((w) => (
-          <WorkerModel key={w.id} worker={w} levels={layout.levels} />
+          <WorkerModel key={w.id} worker={w} levels={layout.levels} aisles={layout.aisles} />
         ))}
 
       {selected && (

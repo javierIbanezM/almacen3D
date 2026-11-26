@@ -9,6 +9,7 @@ interface RightPanelProps {
   selected: Pos
   rackPositions: Pos[]
   levels: number
+  aisles: number
   colorCtx: ColorContext
   proposal: Proposal | null
   onSelect: (id: string) => void
@@ -49,7 +50,7 @@ function Grid({ title, cells, levels, colorCtx, selectedId, onSelect }: { title:
   )
 }
 
-export function RightPanel({ selected: p, rackPositions, levels, colorCtx, proposal, onSelect, onClose }: RightPanelProps) {
+export function RightPanel({ selected: p, rackPositions, levels, aisles, colorCtx, proposal, onSelect, onClose }: RightPanelProps) {
   const total = rackPositions.filter((x) => x.status !== 'blocked').length
   const occupied = rackPositions.filter((x) => x.status !== 'free' && x.status !== 'blocked').length
   const pct = total ? Math.round((occupied / total) * 100) : 0
@@ -64,7 +65,7 @@ export function RightPanel({ selected: p, rackPositions, levels, colorCtx, propo
     <aside className="hud right glass panel">
       <div className="panel-head">
         <div>
-          <h2>Pasillo {aisleLetter(p.aisle)} · lado {p.side ? 'izquierdo' : 'derecho'}</h2>
+          <h2>Pasillo {p.ubic ? p.ubic[3] : `${aisleLetter(p.aisle, aisles)} · lado ${p.side ? 'izquierdo' : 'derecho'}`}</h2>
           <span className="muted">{occupied} de {total} posiciones ocupadas · {pct}%</span>
         </div>
         <button className="close" aria-label="Cerrar" onClick={onClose}>×</button>
@@ -78,8 +79,16 @@ export function RightPanel({ selected: p, rackPositions, levels, colorCtx, propo
           <dt>Producto</dt><dd>{p.desc ?? '—'}</dd>
           <dt>Rotación</dt><dd>{p.sku ? `${p.rot.toLocaleString('es-CL')} mov/mes` : '—'}</dd>
           <dt>Clase ABC</dt><dd>{p.abc ?? '—'}</dd>
-          <dt>Posición</dt><dd>{p.bay + 1} · módulo {Math.floor(p.bay / MODULE) + 1} (hueco {(p.bay % MODULE) + 1} de {MODULE})</dd>
-          <dt>Altura</dt><dd>{p.level + 1} de {levels}</dd>
+          {p.ubic ? (
+            <>
+              <dt>Ubicación</dt><dd>{p.ubic}</dd>
+            </>
+          ) : (
+            <>
+              <dt>Posición</dt><dd>{p.bay + 1} · módulo {Math.floor(p.bay / MODULE) + 1} (hueco {(p.bay % MODULE) + 1} de {MODULE})</dd>
+              <dt>Altura</dt><dd>{p.level + 1} de {levels}</dd>
+            </>
+          )}
           <dt>Distancia al andén</dt><dd>{p.dist} m</dd>
         </dl>
         {colorCtx.mode === 'proposal' && proposal && (

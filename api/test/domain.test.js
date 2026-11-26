@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import { makeId, computeKpis, matches } from '../src/models/domain.js';
 import { createDemoSource } from '../src/models/sources/demoSource.js';
 
-test('makeId formatea PASILLO-LADO-POSICION-ALTURA', () => {
-  assert.equal(makeId(1, 1, 4, 2), 'B-I-005-03');
+test('makeId formatea PASILLO-LADO-POSICION-ALTURA, con la letra contada desde el extremo opuesto (A junto a la playa 201)', () => {
+  // Con 20 pasillos (indices 0..19), el indice 18 es la letra B (solo el ultimo, indice 19, es la A).
+  assert.equal(makeId(18, 1, 4, 2, 20), 'B-I-005-03');
+  assert.equal(makeId(19, 0, 0, 0, 20), 'A-D-001-01');
+  assert.equal(makeId(0, 0, 0, 0, 20), 'T-D-001-01');
 });
 
 test('computeKpis cuenta estados y ocupacion', () => {

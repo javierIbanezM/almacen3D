@@ -184,10 +184,10 @@ export function Environment({ layout }: { layout: Layout }) {
   const wallH = 4
   // Rotulos de estanteria: pasillo-lado (D = derecha, I = izquierda segun entra la trilateral). Los racks de
   // pasillos contiguos van espalda con espalda, p. ej. "A-I · B-D".
-  const rackLabels: { x: number; text: string }[] = [{ x: aisleX(0) - SIDE_OFF, text: `${aisleLetter(0)}-D` }]
-  for (let a = 0; a < aisles - 1; a++) rackLabels.push({ x: aisleX(a) + AISLE_GAP / 2, text: `${aisleLetter(a)}-I · ${aisleLetter(a + 1)}-D` })
-  rackLabels.push({ x: aisleX(aisles - 1) + SIDE_OFF, text: `${aisleLetter(aisles - 1)}-I` })
-  const aisleTags = Array.from({ length: aisles }, (_, a) => ({ x: aisleX(a), text: aisleLetter(a) }))
+  const rackLabels: { x: number; text: string }[] = [{ x: aisleX(0) - SIDE_OFF, text: `${aisleLetter(0, aisles)}-D` }]
+  for (let a = 0; a < aisles - 1; a++) rackLabels.push({ x: aisleX(a) + AISLE_GAP / 2, text: `${aisleLetter(a, aisles)}-I · ${aisleLetter(a + 1, aisles)}-D` })
+  rackLabels.push({ x: aisleX(aisles - 1) + SIDE_OFF, text: `${aisleLetter(aisles - 1, aisles)}-I` })
+  const aisleTags = Array.from({ length: aisles }, (_, a) => ({ x: aisleX(a), text: aisleLetter(a, aisles) }))
 
   return (
     <>
