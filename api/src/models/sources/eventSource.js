@@ -400,6 +400,11 @@ export function createEventSource({ aisles, bays, levels, file }) {
         z: p.z,
         label: p.label,
         alta: true,
+        sku: p.item?.sku ?? null,
+        desc: p.item?.desc ?? null,
+        client: p.item?.client ?? null,
+        qty: p.qty ?? 0,
+        lot: p.lot ?? null,
       })),
     }),
     getOps: () => ({
@@ -422,7 +427,7 @@ export function createEventSource({ aisles, bays, levels, file }) {
         fileCheckCooldown = 1;
         readEvents();
       }
-      workers.forEach((w) => stepWorker(w, dt));
+      workers.forEach((w) => stepWorker(w, dt, workers));
       return [...changedBuffer.values()];
     },
   };

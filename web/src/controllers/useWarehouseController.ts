@@ -4,7 +4,7 @@ import { useOptimizer } from './useOptimizer'
 import { aisleX, slotPosition } from '../models/geometry'
 import { viewPreset } from '../models/views'
 import type { ColorContext } from '../models/colors'
-import type { CameraView, Pos, Status, ViewMode } from '../models/types'
+import type { CameraView, PalletItem, Pos, Status, ViewMode } from '../models/types'
 
 const DEFAULT_STATUSES: Status[] = ['occupied', 'reserved', 'alert', 'blocked']
 
@@ -23,7 +23,8 @@ export function useWarehouseController() {
   const [showCranes, setShowCranes] = useState(true)
   const [activeStatuses, setActiveStatuses] = useState<Set<Status>>(() => new Set(DEFAULT_STATUSES))
   const [zone, setZone] = useState<string | null>(null)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedIdState] = useState<string | null>(null)
+  const [selectedPalletId, setSelectedPalletIdState] = useState<string | null>(null)
   const [hovered, setHovered] = useState<Pos | null>(null)
   const [camera, setCamera] = useState<CameraCommand | null>(null)
   const [view, setViewState] = useState<CameraView>('3d')
@@ -41,9 +42,22 @@ export function useWarehouseController() {
     [mode, activeStatuses, zone, lightEmpty],
   )
 
+  const setSelectedId = useCallback((id: string | null) => {
+    setSelectedIdState(id)
+    if (id) setSelectedPalletIdState(null)
+  }, [])
+  const setSelectedPalletId = useCallback((id: string | null) => {
+    setSelectedPalletIdState(id)
+    if (id) setSelectedIdState(null)
+  }, [])
+
   const selected = useMemo(
     () => (data && selectedId ? (data.positions.find((p) => p.id === selectedId) ?? null) : null),
     [data, selectedId],
+  )
+  const selectedPallet = useMemo(
+    () => (data && selectedPalletId ? (data.entities.pallets.find((p) => p.id === selectedPalletId) ?? null) : null),
+    [data, selectedPalletId],
   )
   const rackPositions = useMemo(
     () => (data && selected ? data.positions.filter((p) => p.rack === selected.rack) : []),
@@ -100,6 +114,8 @@ export function useWarehouseController() {
     setCamera((c) => ({ key: (c?.key ?? 0) + 1, kind: 'zoom', factor }))
   }, [])
 
+  const onSelectPallet = useCallback((p: PalletItem) => setSelectedPalletId(p.id), [setSelectedPalletId])
+
   return {
     data,
     connected,
@@ -118,6 +134,7 @@ export function useWarehouseController() {
     zones,
     dockIds,
     selected,
+    selectedPallet,
     rackPositions,
     hovered,
     camera,
@@ -125,6 +142,8 @@ export function useWarehouseController() {
     toggleStatus,
     setZone,
     setSelectedId,
+    setSelectedPalletId,
+    onSelectPallet,
     setHovered,
     focusPosition,
     setView,

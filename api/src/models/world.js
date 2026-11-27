@@ -41,6 +41,12 @@ export const PLAYA_Z0 = -9.5; // 4,6 m de apron desde el culo del camion (ver DO
 export const BUF_SLOTS = 6;
 export const BUF_PITCH = 1.3; // palet con su lado largo (1,2 m) en el sentido de marcha de la transpaleta + holgura
 
+// Junto a cada pilar de la marquesina, en el hueco entre el pilar y la playa, hay dos filas de 5 huecos en
+// linea (en profundidad): una hacia los camiones y otra hacia el interior. Van con la playa PAR del pilar
+// (p.ej. junto al pilar 208-209 son "208A"/"208B"), paso mas ajustado que el de la playa para que quepan 5.
+export const PILLAR_SLOT_COUNT = 5;
+export const PILLAR_SLOT_PITCH = 0.9;
+
 // Muelles y playas reales: 10 puertas fijas, numeradas M5..M14 y playas 201..210 (una por muelle).
 // El pasillo "A" (ver domain.js: aisleLetter) esta en el extremo de mayor x; por eso el muelle/playa de ESE extremo
 // recibe el numero mas bajo (M5 / 201) y el del extremo opuesto el mas alto (M14 / 210): al reves que el indice fisico,
@@ -52,8 +58,10 @@ export const PLAYA_FIRST_NUM = 201;
 export const aisleX = (aisle) => aisle * AISLE_GAP;
 export const bayZ = (bay) => RACK_Z0 + bay * BAY_W;
 
-export function buildFrontLayout(aisles, bays) {
-  const x0 = -4;
+export function buildFrontLayout(aisles, bays, { pillarsAtPlayaMid = false } = {}) {
+  // Con pillarsAtPlayaMid el pilar de la playa 210 (sin pareja al otro lado, ver PIL-210 mas abajo) lleva sus
+  // dos mini-playas colgando hacia la pared de la nave: se ensancha un poco ese lado para que les quede sitio.
+  const x0 = pillarsAtPlayaMid ? -5 : -4;
   const x1 = (aisles - 1) * AISLE_GAP + SIDE_OFF + RACK_HALF + 3.5;
   const width = x1 - x0;
   const rackEnd = bayZ(bays - 1) + BAY_W / 2;
@@ -87,9 +95,26 @@ export function buildFrontLayout(aisles, bays) {
     rows: PLAYA_ROWS,
   }));
 
-  // Pilares de la marquesina: uno cada 2 muelles (nunca en la propia puerta, para no estorbar la maniobra del camion).
+  // Pilares de la marquesina: uno cada 2 muelles (nunca en la propia puerta, para no estorbar la maniobra del
+  // camion), mas uno junto al extremo de la playa 210 (no tiene pareja). Con `pillarsAtPlayaMid` (solo el
+  // modo sql, que es el unico que conoce las mini-playas de 5 huecos que llevan) van en la MITAD de la
+  // profundidad real de la playa en vez de junto a la pared del muelle: la simulacion generica (demo/events)
+  // no sabe evitarlos ahi (sus operarios cruzan la playa en linea recta) y chocarian.
   const pillars = [];
-  for (let i = 1; i < n - 1; i += 2) pillars.push({ id: `PIL-${i}`, x: (docks[i].x + docks[i + 1].x) / 2, z: DOCK_WALL_Z + 1.4 });
+  const pillarSlots = [];
+  const PILLAR_Z = pillarsAtPlayaMid ? PLAYA_Z0 + PLAYA_D / 2 : DOCK_WALL_Z + 1.4;
+  function addPillar(id, x, evenPlayaNum) {
+    pillars.push({ id, x, z: PILLAR_Z });
+    const colW = PLAYA_PX;
+    const rowsD = PILLAR_SLOT_COUNT * PILLAR_SLOT_PITCH;
+    pillarSlots.push({ id: `${evenPlayaNum}B`, dock: null, kind: 'despacho', name: `Pilar ${evenPlayaNum}B`, x: x - colW / 2, z: PILLAR_Z - rowsD, w: colW, d: rowsD, cols: 1, rows: PILLAR_SLOT_COUNT });
+    pillarSlots.push({ id: `${evenPlayaNum}A`, dock: null, kind: 'recepcion', name: `Pilar ${evenPlayaNum}A`, x: x - colW / 2, z: PILLAR_Z, w: colW, d: rowsD, cols: 1, rows: PILLAR_SLOT_COUNT });
+  }
+  for (let i = 1; i < n - 1; i += 2) addPillar(`PIL-${i}`, (docks[i].x + docks[i + 1].x) / 2, PLAYA_FIRST_NUM + (docks[i + 1].num - DOCK_FIRST_NUM));
+  // playa 210 (docks[0]) no tiene pareja al otro lado: su pilar va centrado en el hueco entre la pared de la
+  // nave (x0) y el borde de la playa 210 (playas[0].x, que ya es ese borde -- ver como se calcula arriba),
+  // igual que los demas pilares quedan centrados entre los bordes de sus dos playas vecinas.
+  addPillar('PIL-210', (x0 + playas[0].x) / 2, PLAYA_FIRST_NUM + (docks[0].num - DOCK_FIRST_NUM));
 
   // Zonas de 6 palets a la entrada de cada pasillo: derecha = entrada de mercancia, izquierda = salida de pedidos.
   const buffers = [];
@@ -104,14 +129,22 @@ export function buildFrontLayout(aisles, bays) {
   // Puerta externa junto a la playa 210 (el extremo de menor x): por donde entran/salen los bultos cuyo otro
   // extremo (origen o destino) no es una ubicacion propia de este visor (miniload, consolidacion, otra zona...).
   const externalDoor = { x: playas[0].x - 3, z: CORRIDOR_Z };
+  // Puerta externa opuesta, junto a la playa 201 (el extremo de mayor x): para CAB3/603, que es otra zona de
+  // cabeceras/estanteria distinta (otra trilateral, "TRILATERALB3") y esta al otro lado del almacen.
+  const externalDoor2 = { x: playas[playas.length - 1].x + PLAYA_W + 3, z: CORRIDOR_Z };
 
   return {
     docks,
     playas,
     pillars,
+    // Las mini-playas de 5 huecos junto a cada pilar: aparte de `playas` (no las usan demo/events, solo el
+    // modo sql las añade a su propio layout -- ver sqlSource.js) para no afectar la navegacion/simulacion
+    // generica del resto de fuentes.
+    pillarSlots,
     buffers,
     stalls,
     externalDoor,
+    externalDoor2,
     building: { x0, x1, z0: DOCK_WALL_Z, z1: rackEnd + 14 },
     compound: { x0: x0 - 9, x1: x1 + 9, z0: -84, z1: rackEnd + 18 },
     bulk: { x0: x0 + 3, x1: x0 + 3 + Math.min(30, width * 0.35), z0: rackEnd + 3, z1: rackEnd + 13 },

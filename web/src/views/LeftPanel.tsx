@@ -75,7 +75,7 @@ function Occupancy(p: LeftPanelProps) {
         </ul>
         <ul className="feed">
           {entities.workers
-            .filter((w) => w.role !== 'trilateral' || w.action !== 'Esperando')
+            .filter((w) => (w.role !== 'trilateral' && w.role !== 'liveMove') || w.action !== 'Esperando')
             .slice(0, 30)
             .map((w) => (
               <li key={w.id}>
@@ -204,7 +204,7 @@ function ProposalView({ proposal, onMode, onPick }: LeftPanelProps) {
 
       <section>
         <h3>Recorrido al mes</h3>
-        <div className="km-row"><span>Bodega actual</span><b>{nf.format(summary.kmCurrent)} km</b></div>
+        <div className="km-row"><span>Aza Logistics actual</span><b>{nf.format(summary.kmCurrent)} km</b></div>
         <div className="bar big"><div style={{ width: '100%', background: 'linear-gradient(90deg,#f59e0b,#f97316)' }} /></div>
         <div className="km-row"><span>Con la propuesta</span><b>{nf.format(summary.kmProposed)} km</b></div>
         <div className="bar big"><div style={{ width: `${ratio}%`, background: 'linear-gradient(90deg,#16a34a,#22c55e)' }} /></div>
@@ -246,7 +246,7 @@ function ProposalView({ proposal, onMode, onPick }: LeftPanelProps) {
 }
 
 export function LeftPanel(props: LeftPanelProps) {
-  const title = props.mode === 'proposal' ? 'Propuesta de ordenamiento' : props.mode === 'heat' ? 'Mapa de calor' : 'Estado de la bodega'
+  const title = props.mode === 'proposal' ? 'Propuesta de ordenamiento' : props.mode === 'heat' ? 'Mapa de calor' : 'Estado de Aza Logistics'
   return (
     <aside className="hud left glass panel">
       <div className="panel-head">

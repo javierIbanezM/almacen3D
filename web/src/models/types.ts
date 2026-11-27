@@ -121,6 +121,11 @@ export interface PalletItem {
   z: number
   label: string
   alta: boolean
+  sku?: string | null
+  desc?: string | null
+  client?: string | null
+  qty?: number
+  lot?: string | null
 }
 
 export interface Entities {
@@ -159,6 +164,11 @@ export interface UpdateEvent {
   changed: Pos[]
   entities: Entities
   kpis: Kpis
+}
+
+/** Evento rapido (cada 250 ms, sin tocar la base de datos): solo la posicion de los NPCs. */
+export interface EntitiesTickEvent {
+  entities: Entities
 }
 
 export const STATUS_LABEL: Record<Status, string> = {

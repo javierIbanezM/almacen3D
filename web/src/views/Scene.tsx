@@ -7,7 +7,7 @@ import { positionColor } from '../models/colors'
 import { viewPreset, worldBounds } from '../models/views'
 import { STATUS_LABEL } from '../models/types'
 import type { ColorContext } from '../models/colors'
-import type { Entities, Layout, Pos } from '../models/types'
+import type { Entities, Layout, PalletItem, Pos } from '../models/types'
 import type { CameraCommand } from '../controllers/useWarehouseController'
 import { AisleZones, Front, Pallets } from './Entities'
 import { TruckModel, WorkerModel } from './Vehicles'
@@ -26,6 +26,7 @@ interface SceneProps {
   camera: CameraCommand | null
   onSelect: (id: string | null) => void
   onHover: (p: Pos | null) => void
+  onSelectPallet?: (p: PalletItem) => void
 }
 
 const tmp = new THREE.Object3D()
@@ -310,7 +311,7 @@ function CameraRig({ cmd }: { cmd: CameraCommand | null }) {
 }
 
 export function Scene(props: SceneProps) {
-  const { layout, positions, entities, filter, colorCtx, lightEmpty, showCranes, selected, hovered, camera, onSelect, onHover } = props
+  const { layout, positions, entities, filter, colorCtx, lightEmpty, showCranes, selected, hovered, camera, onSelect, onHover, onSelectPallet } = props
   const { cx, cz, size } = worldBounds(layout)
   const initial = useMemo(() => viewPreset('3d', layout), [layout])
   const center = useMemo<[number, number, number]>(() => [cx, 1, cz], [cx, cz])
@@ -327,7 +328,7 @@ export function Scene(props: SceneProps) {
       <Front layout={layout} pallets={entities.pallets} />
       <Boxes positions={positions} filter={filter} colorCtx={colorCtx} lightEmpty={lightEmpty} onSelect={onSelect} onHover={onHover} />
       <AisleZones layout={layout} />
-      <Pallets pallets={entities.pallets} />
+      <Pallets pallets={entities.pallets} onSelect={onSelectPallet} />
       {entities.trucks.map((t) => (
         <TruckModel key={t.id} truck={t} />
       ))}

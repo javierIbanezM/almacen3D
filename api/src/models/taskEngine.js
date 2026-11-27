@@ -51,7 +51,21 @@ export function createTaskEngine(nav) {
     }
   }
 
-  function stepWorker(w, dt) {
+  // Separacion minima entre dos NPCs para que no se superpongan visualmente al cruzarse. Orden total y
+  // estable por `id` (en vez de por quien "llego primero" o por distancia al objetivo, que puede empatar o
+  // cambiar de un tick a otro): evita que se bloqueen el uno al otro para siempre (un ciclo A espera a B
+  // espera a A), a costa de que el de id "mayor" sea siempre el que ceda el paso si los dos coinciden ahi.
+  const MIN_WORKER_GAP = 1.3;
+  function blockedByOther(w, others) {
+    for (const o of others) {
+      if (o === w || o.x == null || String(o.id) >= String(w.id)) continue;
+      if (Math.hypot(o.x - w.x, o.z - w.z) < MIN_WORKER_GAP) return true;
+    }
+    return false;
+  }
+
+  /** `others`: el resto de NPCs activos ahora mismo (para no atravesarse entre ellos al moverse). */
+  function stepWorker(w, dt, others = []) {
     if (w.leg && w.arrived) {
       if (w.wait > 0) {
         w.wait -= dt;
@@ -74,6 +88,7 @@ export function createTaskEngine(nav) {
       w.action = w.leg.label;
       w.arrived = false;
     }
+    if (blockedByOther(w, others)) return; // otro NPC mas cerca: se espera un tick en vez de atravesarlo
     if (advance(w, w.speed * dt)) {
       w.arrived = true;
       w.leg.onArrive?.();

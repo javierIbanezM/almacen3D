@@ -1,0 +1,268 @@
+/**
+ * Vigila la tabla `logs` de la base de datos Planificador (SRVFact) para la llegada/salida de camiones y la
+ * carga/descarga de bultos, y resuelve cada evento contra `planigrid`/`expediciones`/`preavisos`/
+ * `muellesasignados` para saber a que muelle y playa real corresponde. Esquema confirmado contra produccion
+ * (27-nov-2026):
+ *
+ *  - dbo.logs(id, fecha, usuario, descripcion, instruccion, tiporeferencia, referencia): tabla de auditoria de
+ *    TODOS los almacenes mezclados. `referencia` = `idplanigrid` cuando `tiporeferencia='idplanigrid'`.
+ *    Patrones reales de `descripcion`:
+ *      "Fecha llegada insertada: DD/MM/YYYY HH:mm"   -> el camion llega al patio
+ *      "Fecha salida insertada: DD/MM/YYYY HH:mm"    -> el camion sale de su muelle
+ *      "Se añade bulto al albarán <albaran>"          -> se mete/saca un bulto (ver `inOut`)
+ *      "Se quita bulto al albarán <albaran>"          -> deshace el anterior (NO es "se elimina", confirmado)
+ *  - dbo.planigrid(id, "in-out", almacen, ...): "in-out" = 'OUT' (expedicion/carga) o 'IN' (preaviso/descarga).
+ *  - dbo.muellesasignados(idplanigrid, muelleasign, fecharegistro): el muelle ASIGNADO; puede haber varias filas
+ *    por idplanigrid (reasignaciones), la vigente es la de `fecharegistro` mas reciente.
+ *  - dbo.expediciones(idplanigrid, pedido, almacen, playa, ...): pedido = el "albaran" que trae el log, para OUT.
+ *  - dbo.preavisos(idplanigrid, albaran, almacen, playa, ...): albaran = el mismo valor, para IN.
+ *  - dbo.muelles(almacen, muelle, habilitado): catalogo de muelles reales por almacen (SAGUNTO tiene 1-22).
+ *
+ * El visor solo modela los muelles DOCK_FIRST_NUM..DOCK_FIRST_NUM+DOCK_COUNT-1 (M5-M14): cualquier evento de
+ * un muelle fuera de ese rango, o sin muelle asignado todavia, se ignora.
+ *
+ * El filtro al almacen vigilado se hace en la PROPIA consulta SQL (JOIN logs+planigrid con WHERE almacen=...,
+ * ver fetchCandidateRows), no fila a fila en JS: `logs` mezcla todos los almacenes y la inmensa mayoria de
+ * filas no son de este almacen, asi que descartarlas ya en la base de datos evita una consulta de mas por
+ * cada una de ellas.
+ */
+import sql from 'mssql';
+import { DOCK_COUNT, DOCK_FIRST_NUM } from '../models/world.js';
+
+const PLAYA_RE = /^[SE]2(0[1-9]|10)(\.\d+)?$/i;
+
+/**
+ * Formatos reales confirmados de "Se añade/quita bulto al albarán X":
+ *  - "...al albarán 0080628"                              -> sin sufijo
+ *  - "...al albarán 271126 en: E206"                      -> con la PLAYA (E206)
+ *  - "...al albarán 2601399 (contenedor: 000079121)"       -> con un contenedor, NO es una playa
+ * Solo el sufijo " en: X" da la playa directamente; con el de "(contenedor: ...)" o sin sufijo, `playa` queda
+ * sin definir y quien la use debe resolverla contra expediciones/preavisos (confirmado que "quita" nunca
+ * trae ningun sufijo).
+ */
+function extractAlbaran(descripcion, verb) {
+  const m = new RegExp(`^${verb} al albar[aá]n (.+?)(?:\\s+en:\\s*(.+)|\\s+\\(contenedor:\\s*[^)]*\\))?$`, 'i').exec(descripcion.trim());
+  if (!m) return null;
+  return { albaran: m[1].trim(), playa: m[2]?.trim() };
+}
+
+/** Clasifica una linea de `logs`. Devuelve null si no es ninguno de los eventos que nos interesan. */
+export function classifyLogLine(descripcion) {
+  const d = String(descripcion ?? '').trim();
+  if (/^Fecha llegada insertada:/i.test(d)) return { kind: 'llegada' };
+  if (/^Fecha salida insertada:/i.test(d)) return { kind: 'salida' };
+  // Confirmado en produccion: una fecha de llegada/salida se puede insertar y luego ANULAR (p.ej. 199131:
+  // salida insertada a las 14:35, eliminada a las 14:47 -- el camion nunca llego a irse de verdad).
+  if (/^Fecha llegada eliminada:/i.test(d)) return { kind: 'llegadaCancelada' };
+  if (/^Fecha salida eliminada:/i.test(d)) return { kind: 'salidaCancelada' };
+  // "Muelle Nuevo: "6", Anterior: """: puede venir sola o junto a otros campos cambiados en la misma linea
+  // (Observación, Precinto...), asi que se busca en cualquier posicion, no anclado al principio.
+  const muelleMatch = /Muelle Nuevo:\s*"(\d+)"/i.exec(d);
+  if (muelleMatch) return { kind: 'muelle', muelle: Number(muelleMatch[1]) };
+  const added = extractAlbaran(d, 'Se añade bulto');
+  if (added) return { kind: 'add', ...added };
+  const removed = extractAlbaran(d, 'Se quita bulto');
+  if (removed) return { kind: 'remove', ...removed };
+  return null;
+}
+
+/** true si `playa` es una de las que modela el visor (S201..S210 / E201..E210, con o sin sub-hueco). */
+export function isModeledPlaya(playa) {
+  return PLAYA_RE.test(String(playa ?? '').trim());
+}
+
+export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
+  const almacen = String(env.LUX_WAREHOUSE ?? '').toUpperCase(); // mismo almacen fisico que el resto del visor
+  const pollMs = Number(env.PLANIFICADOR_POLL_MS ?? 2000);
+  const dockFirst = DOCK_FIRST_NUM;
+  const dockLast = DOCK_FIRST_NUM + DOCK_COUNT - 1;
+
+  const config = {
+    server: env.DB_SERVER_PLANIFICADOR,
+    database: env.DB_NAME_PLANIFICADOR,
+    user: env.DB_USER_PLANIFICADOR,
+    password: env.DB_PASSWORD_PLANIFICADOR,
+    options: { encrypt: env.DB_ENCRYPT === 'true', trustServerCertificate: env.DB_TRUST_CERT !== 'false' },
+    pool: { max: 3 },
+    requestTimeout: 15000,
+  };
+
+  let pool;
+  let lastId = 0;
+  let polling = false;
+  let timer = null;
+
+  /**
+   * Trae en UNA sola ida y vuelta las filas candidatas de `logs` ya unidas con `planigrid` (almacen, in-out)
+   * y el muelle vigente (subconsulta a `muellesasignados`), filtrando el almacen en la propia consulta --
+   * antes se pedia esto fila a fila (una o dos consultas por cada candidata, de CUALQUIER almacen) y la
+   * inmensa mayoria eran de otros almacenes y se descartaban despues. El primer SELECT (sin el filtro de
+   * almacen) da el ultimo id visto de TODO `logs`, para no releer de mas la proxima vez aunque este sondeo
+   * no tuviera ninguna fila de SAGUNTO.
+   */
+  async function fetchCandidateRows() {
+    const res = await pool
+      .request()
+      .input('since', sql.Int, lastId)
+      .input('almacen', sql.VarChar, almacen)
+      .query(
+        `SELECT MAX(id) AS maxId FROM dbo.logs WHERE id > @since;
+
+         SELECT l.id, l.descripcion, l.referencia, p.[in-out] AS inOut,
+                (SELECT TOP 1 muelleasign FROM dbo.muellesasignados WHERE idplanigrid=p.id ORDER BY fecharegistro DESC) AS muelleAsignado
+         FROM dbo.logs l
+         JOIN dbo.planigrid p ON p.id = TRY_CAST(l.referencia AS INT)
+         WHERE l.id > @since AND l.tiporeferencia='idplanigrid' AND p.almacen=@almacen
+         ORDER BY l.id;`,
+      );
+    const maxId = res.recordsets[0][0]?.maxId;
+    return { maxId: Number.isInteger(maxId) ? maxId : lastId, rows: res.recordsets[1] };
+  }
+
+  /** Playa real de un albaran (pedido en expediciones si es OUT, albaran en preavisos si es IN): solo hace
+   *  falta cuando el texto del log no la trae directamente (ver extractAlbaran). */
+  async function playaDe(idplanigrid, albaran, inOut) {
+    const tabla = inOut === 'OUT' ? 'expediciones' : 'preavisos';
+    const columna = inOut === 'OUT' ? 'pedido' : 'albaran';
+    const r = await pool
+      .request()
+      .input('id', sql.Int, idplanigrid)
+      .input('alb', sql.VarChar, albaran)
+      .query(`SELECT TOP 1 playa FROM dbo.${tabla} WHERE idplanigrid=@id AND ${columna}=@alb`);
+    return r.recordset[0]?.playa ?? null;
+  }
+
+  /**
+   * Para un camion que YA estaba atracado al arrancar el visor (ver fetchArrivedNow): cuantos bultos lleva
+   * procesados de verdad hasta ahora y en que playa, leyendo TODO el historial de `logs` de ese idplanigrid
+   * (no solo lo nuevo desde que arrancamos) -- sin esto, un camion que lleva horas cargando/descargando
+   * aparece de golpe "recien llegado" (0 bultos) al reiniciar el visor, muy por detras de la realidad.
+   */
+  async function fetchBultoProgress(idplanigrid, inOut) {
+    const tabla = inOut === 'OUT' ? 'expediciones' : 'preavisos';
+    const [playaRes, logsRes] = await Promise.all([
+      pool.request().input('id', sql.Int, idplanigrid).query(`SELECT TOP 1 playa FROM dbo.${tabla} WHERE idplanigrid=@id`),
+      pool
+        .request()
+        .input('id', sql.Int, idplanigrid)
+        .query(`SELECT descripcion FROM dbo.logs WHERE tiporeferencia='idplanigrid' AND TRY_CAST(referencia AS INT)=@id ORDER BY id`),
+    ]);
+    let bultos = 0;
+    for (const row of logsRes.recordset) {
+      const c = classifyLogLine(row.descripcion);
+      if (c?.kind === 'add') bultos++;
+      else if (c?.kind === 'remove') bultos--;
+    }
+    return { playa: playaRes.recordset[0]?.playa ?? null, bultos: Math.max(0, bultos) };
+  }
+
+  async function handleRow(row) {
+    const classified = classifyLogLine(row.descripcion);
+    if (!classified) return;
+    const idplanigrid = Number(row.referencia);
+    if (!Number.isInteger(idplanigrid)) return;
+    const muelle = Number.isInteger(row.muelleAsignado) && row.muelleAsignado >= dockFirst && row.muelleAsignado <= dockLast ? row.muelleAsignado : null;
+    if (env.PLANIFICADOR_DEBUG === 'true') onLog?.(`DEBUG fila ${row.id} idplanigrid=${idplanigrid} clasificado=${JSON.stringify(classified)} inOut=${row.inOut} muelle=${muelle}`);
+
+    try {
+      if (classified.kind === 'llegada' || classified.kind === 'salida' || classified.kind === 'llegadaCancelada' || classified.kind === 'salidaCancelada') {
+        // La llegada NO exige muelle: un camion puede llegar y esperar en el patio antes de que le asignen uno.
+        // "salidaCancelada" si manda el muelle (vigente), por si hay que re-crear el camion porque ya se habia
+        // ido del todo en nuestro modelo antes de que anularan la salida.
+        onEvent?.({ kind: classified.kind, idplanigrid, inOut: row.inOut, muelle });
+        return;
+      }
+      if (classified.kind === 'muelle') {
+        // Esta linea ES la asignacion: el numero viene en el propio texto, no en muellesasignados (que
+        // puede ir un paso por detras si dos filas llegan muy juntas).
+        if (classified.muelle < dockFirst || classified.muelle > dockLast) return; // fuera de M5-M14
+        onEvent?.({ kind: 'muelle', idplanigrid, muelle: classified.muelle, inOut: row.inOut });
+        return;
+      }
+      // add / remove bulto: exige muelle vigente (sin dock asignado no hay donde cargar/descargar).
+      if (muelle === null) return;
+      // la playa normalmente viene en el propio texto ("... en: E206"); si no, se resuelve contra
+      // expediciones/preavisos (confirmado que "Se quita bulto" nunca la trae).
+      const playa = classified.playa ?? (await playaDe(idplanigrid, classified.albaran, row.inOut));
+      if (!isModeledPlaya(playa)) return; // playa fuera de rango (p.ej. S101.x): no es de este modelo
+      onEvent?.({ kind: classified.kind, idplanigrid, muelle, inOut: row.inOut, playa, albaran: classified.albaran });
+    } catch (err) {
+      onLog?.(`fallo resolviendo log ${row.id} (idplanigrid ${idplanigrid}): ${err.message}`);
+    }
+  }
+
+  async function poll() {
+    if (polling) return;
+    polling = true;
+    try {
+      const { maxId, rows } = await fetchCandidateRows();
+      lastId = maxId;
+      for (const row of rows) await handleRow(row);
+    } catch (err) {
+      onLog?.(`fallo sondeando logs: ${err.message}`);
+    } finally {
+      polling = false;
+    }
+  }
+
+  /**
+   * Foto inicial (una sola consulta, no repetida): camiones que ya habian llegado antes de arrancar (con
+   * muelle en M5-M14, sin muelle todavia, o con un muelle fuera de ese rango -- en los dos ultimos casos se
+   * quedan aparcados en el patio, igual que una "llegada" sin muelle en vivo; ver handlePlanEvent). Sin
+   * esto, un camion que llego hace horas nunca aparece (solo reaccionamos a eventos NUEVOS desde que
+   * arranca), aunque le sigan añadiendo bultos o le asignen muelle despues. Se descartan los que llevan
+   * muchisimo sin salida (semanas/meses): son registros abandonados, no camiones reales ahi ahora.
+   */
+  async function fetchArrivedNow() {
+    const freshHours = Number(env.PLANIFICADOR_FRESH_HOURS ?? 12);
+    const r = await pool
+      .request()
+      .input('almacen', sql.VarChar, almacen)
+      .input('freshHours', sql.Int, freshHours)
+      .query(
+        `SELECT p.id AS idplanigrid, p.[in-out] AS inOut,
+                (SELECT TOP 1 muelleasign FROM dbo.muellesasignados WHERE idplanigrid=p.id ORDER BY fecharegistro DESC) AS muelle
+         FROM dbo.planigrid p
+         WHERE p.almacen=@almacen AND p.fechallegada IS NOT NULL AND p.fechasalida IS NULL
+           AND p.fechallegada > DATEADD(HOUR, -@freshHours, GETDATE())`,
+      );
+    const arrived = r.recordset.map((row) => ({
+      idplanigrid: row.idplanigrid,
+      inOut: row.inOut,
+      muelle: Number.isInteger(row.muelle) && row.muelle >= dockFirst && row.muelle <= dockLast ? row.muelle : null,
+    }));
+    // Solo hace falta el progreso de bultos para los que YA tienen muelle: sin muelle todavia no hay nada
+    // que cargar/descargar en el visor.
+    await Promise.all(
+      arrived
+        .filter((t) => t.muelle !== null)
+        .map(async (t) => {
+          try {
+            const { playa, bultos } = await fetchBultoProgress(t.idplanigrid, t.inOut);
+            t.playa = playa;
+            t.bultos = bultos;
+          } catch (err) {
+            onLog?.(`fallo leyendo progreso de bultos del idplanigrid ${t.idplanigrid}: ${err.message}`);
+          }
+        }),
+    );
+    return arrived;
+  }
+
+  return {
+    async start() {
+      // ConnectionPool propio: sql.connect(config) usa el pool GLOBAL de mssql, que ya esta en uso para
+      // stockSGADet (otra base de datos) desde sqlSource.js -- reusarlo aqui apuntaria al servidor equivocado.
+      pool = new sql.ConnectionPool(config);
+      await pool.connect();
+      const r = await pool.request().query(`SELECT MAX(id) AS maxId FROM dbo.logs`);
+      lastId = r.recordset[0]?.maxId ?? 0; // arranca desde "ahora": no reproduce todo el historial
+      for (const t of await fetchArrivedNow()) onEvent?.({ kind: 'yaLlegado', ...t });
+      timer = setInterval(() => void poll(), pollMs);
+    },
+    stop() {
+      if (timer) clearInterval(timer);
+      timer = null;
+    },
+  };
+}

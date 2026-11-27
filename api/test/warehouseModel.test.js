@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWarehouseModel } from '../src/models/warehouseModel.js';
 import { createDemoSource } from '../src/models/sources/demoSource.js';
-import { renderState, renderUpdate } from '../src/views/warehouseView.js';
+import { renderEntitiesTick, renderState, renderUpdate } from '../src/views/warehouseView.js';
 
 const build = () => createWarehouseModel(createDemoSource({ aisles: 2, bays: 3, levels: 2 }));
 
@@ -24,6 +24,11 @@ test('vista serializa estado y actualizacion', async () => {
   const s = renderState(m);
   assert.equal(s.positions.length, 24);
   assert.deepEqual(Object.keys(renderUpdate(m, [])).sort(), ['changed', 'entities', 'kpis']);
+});
+
+test('vista del ritmo rapido de entidades: solo trae entities, sin tocar la base de datos', () => {
+  const m = build();
+  assert.deepEqual(Object.keys(renderEntitiesTick(m)), ['entities']);
 });
 
 test('simulacion: camiones llegan a muelle y los pallets se mueven', async () => {

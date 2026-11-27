@@ -65,13 +65,34 @@ test('encodeUbicacion: es el inverso exacto de parseUbicacion para una posicion 
   assert.deepEqual(p, { type: 'rack', aisle: 9, side: 1, bay: 86, level: 0 });
 });
 
+test('parseUbicacion: las bahias 69 a 74 no existen en ninguna cara y se rechazan', () => {
+  assert.equal(parseUbicacion('602A0690101', AISLES), null); // bahia 69, primer caso del rango
+  assert.equal(parseUbicacion('602A0740101', AISLES), null); // bahia 74, ultimo caso del rango
+  assert.equal(parseUbicacion('602T0690101', AISLES), null); // el rango aplica a todas las letras
+  assert.notEqual(parseUbicacion('602A0680101', AISLES), null); // 68 si existe (justo antes del hueco)
+  assert.notEqual(parseUbicacion('602A0750101', AISLES), null); // 75 si existe (justo despues del hueco)
+});
+
+test('parseUbicacion: los niveles 2 y 3 no existen en ninguna cara (de la 1 se pasa a la 4) y se rechazan', () => {
+  assert.equal(parseUbicacion('602A0980201', AISLES), null); // nivel 2
+  assert.equal(parseUbicacion('602A0980301', AISLES), null); // nivel 3
+  assert.equal(parseUbicacion('602T0980201', AISLES), null); // el rango aplica a todas las letras
+  assert.equal(parseUbicacion('602A0980101', AISLES).level, 0); // nivel 1 (interno 0) si existe
+  assert.equal(parseUbicacion('602A0980401', AISLES).level, 3); // nivel 4 (interno 3) si existe, justo despues del hueco
+});
+
+test('parseUbicacion: mini-playa de 5 huecos junto a un pilar (p.ej. "E208A"/"S208B")', () => {
+  assert.deepEqual(parseUbicacion('E208A', AISLES), { type: 'playa', kind: 'rec', playa: '208A' });
+  assert.deepEqual(parseUbicacion('S208B', AISLES), { type: 'playa', kind: 'des', playa: '208B' });
+});
+
 test('parseUbicacion: tolera el sub-hueco del feed de movimientos en vivo, p.ej. "S210.6"', () => {
   assert.deepEqual(parseUbicacion('S210.6', AISLES), { type: 'playa', kind: 'des', playa: '210' });
 });
 
-test('classifyLiveLocation: una playa de SALIDA (S2xx) activa la animacion, una de ENTRADA (E2xx) no', () => {
+test('classifyLiveLocation: una playa de SALIDA (S2xx) y una de ENTRADA (E2xx) activan igual la animacion', () => {
   assert.deepEqual(classifyLiveLocation('S203', AISLES), { type: 'playa', kind: 'des', playa: '203' });
-  assert.equal(classifyLiveLocation('E203', AISLES), null);
+  assert.deepEqual(classifyLiveLocation('E203', AISLES), { type: 'playa', kind: 'rec', playa: '203' });
 });
 
 test('classifyLiveLocation: una ubicacion fuera de este almacen (MINILOAD, 603..., CAB3...) no activa nada', () => {

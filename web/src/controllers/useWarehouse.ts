@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Entities, Kpis, Layout, Pos, UpdateEvent, WarehouseState } from '../models/types'
+import type { Entities, EntitiesTickEvent, Kpis, Layout, Pos, UpdateEvent, WarehouseState } from '../models/types'
 import { setTickSeconds } from '../views/motion'
 
 export interface WarehouseData {
@@ -37,12 +37,6 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
         source.onerror = () => setConnected(false)
         source.addEventListener('update', (ev) => {
           const upd: UpdateEvent = JSON.parse((ev as MessageEvent).data)
-          const now = performance.now() / 1000
-          if (lastMsg.current) {
-            ema.current = ema.current * 0.8 + (now - lastMsg.current) * 0.2
-            setTickSeconds(ema.current)
-          }
-          lastMsg.current = now
           setData((prev) => {
             if (!prev) return prev
             let positions = prev.positions
@@ -55,6 +49,19 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
             }
             return { ...prev, positions, entities: upd.entities, kpis: upd.kpis }
           })
+        })
+
+        // Ritmo rapido (cada 250 ms, no toca la base de datos): solo la posicion de los NPCs, para que el
+        // movimiento se vea fluido aunque "update" (SQL Server) no pueda llegar mas de 1 vez por segundo.
+        source.addEventListener('entities', (ev) => {
+          const tick: EntitiesTickEvent = JSON.parse((ev as MessageEvent).data)
+          const now = performance.now() / 1000
+          if (lastMsg.current) {
+            ema.current = ema.current * 0.8 + (now - lastMsg.current) * 0.2
+            setTickSeconds(ema.current)
+          }
+          lastMsg.current = now
+          setData((prev) => (prev ? { ...prev, entities: tick.entities } : prev))
         })
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Error de conexion con la API')

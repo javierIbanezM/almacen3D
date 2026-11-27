@@ -6,26 +6,48 @@ export function extractParam(line, name) {
   return m ? m[1] : undefined;
 }
 
-/** Identificador de una linea de log si es `exec p_wm_... @estado='MOVIMIENTO' ... @almacen='<warehouse>' ...`, o null si no lo es. */
+const MONTHS = { ene: 1, feb: 2, mar: 3, abr: 4, may: 5, jun: 6, jul: 7, ago: 8, sep: 9, oct: 10, nov: 11, dic: 12 };
+
+/**
+ * La linea de log empieza por "DD-mon-YYYY HH:mm:ss" (mes en español, 3 letras). Lo convierte al formato
+ * "DD/MM/YYYY HH:mm:ss" que usa el campo `fecha` de p_visorMovimiento, para poder cruzarlos. Null si no
+ * se puede leer la fecha.
+ */
+export function logLineTimestamp(line) {
+  const m = /^(\d{2})-([a-z]{3})-(\d{4}) (\d{2}:\d{2}:\d{2})/i.exec(line);
+  const mon = m && MONTHS[m[2].toLowerCase()];
+  if (!mon) return null;
+  return `${m[1]}/${String(mon).padStart(2, '0')}/${m[3]} ${m[4]}`;
+}
+
+/**
+ * Si la linea es `exec p_wm_... @estado='MOVIMIENTO' ... @almacen='<warehouse>' ...`, devuelve su identificador,
+ * el usuario (`@usuario=`) y la hora de la propia linea; si no, null.
+ *
+ * El usuario y la hora son el plan B para encontrar la fila en p_visorMovimiento: algunos movimientos (p.ej.
+ * "Traer" de cabecera a playa, procedimiento p_wm_traedorTraer) traen un `@identificador` en el log que NO
+ * aparece en ninguna fila de p_visorMovimiento (confirmado en produccion) -- en esos casos la unica forma de
+ * encontrar la fila es por usuario + fecha exactos (el campo `fecha` de la fila coincide, al segundo, con la
+ * hora de esta linea de log).
+ */
 export function matchMovimientoLine(line, warehouse) {
   if (!/exec p_wm_\w+/i.test(line)) return null;
   if ((extractParam(line, 'estado') ?? '').toUpperCase() !== 'MOVIMIENTO') return null;
   if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
-  return extractParam(line, 'identificador') ?? null;
+  const identificador = extractParam(line, 'identificador');
+  if (!identificador) return null;
+  return { identificador, usuario: extractParam(line, 'usuario') ?? null, fecha: logLineTimestamp(line) };
 }
 
 /**
- * Vigila el log de LUX mobile (texto plano, crece sin parar) en busca de lineas
- * `exec p_wm_... @estado='MOVIMIENTO' ... @almacen='<LUX_WAREHOUSE>' ... @identificador='<id>'`, y por cada
- * identificador nuevo pregunta a LUX (p_visorMovimiento, sin filtros: es la llamada rapida, 10-14s) hasta
- * encontrar la fila con ese identificador, de la que saca HU, ubicacion origen/destino y cantidad.
+ * Vigila el log de LUX mobile (texto plano, crece sin parar) en busca de lineas de movimiento del almacen
+ * vigilado, y por cada una pregunta a LUX (p_visorMovimiento, sin filtros: es la llamada rapida, 10-14s;
+ * con filtro de fecha tarda 50-60s, comprobado contra produccion) hasta encontrar la fila correspondiente,
+ * de la que saca HU, ubicacion origen/destino y cantidad.
  *
- * p_visorMovimiento con filtro de fecha tarda 50-60s (comprobado contra produccion); por eso se llama SIN
- * filtros y se busca el identificador en la respuesta en vez de pedirselo a LUX ya filtrado.
- *
- * Nota conocida: en una muestra real, las filas de tipo "Traer" (cabecera -> zona de expedicion, codigo TR01)
- * traian `identificador` vacio. Si eso pasa en produccion esos movimientos concretos no se podran resolver por
- * esta via (se abandonan tras `giveUpMs` sin bloquear nada mas); conviene confirmarlo viendo el visor en vivo.
+ * Primero se busca por `identificador` (funciona para trilaterales, p_wm_trilateralUbicar/p_wm_reubicacion...).
+ * Si no aparece asi, se busca por usuario + fecha exactos (funciona para "Traer" de cabecera a playa,
+ * p_wm_traedorTraer, cuyo identificador de fila siempre viene vacio).
  */
 export function createMovementWatcher(env, { onResolved, onLog } = {}) {
   const warehouse = String(env.LUX_WAREHOUSE ?? '').toUpperCase();
@@ -43,7 +65,7 @@ export function createMovementWatcher(env, { onResolved, onLog } = {}) {
     refreshMarginMs: Number(env.LUX_REFRESH_MARGIN_MS ?? 60000),
   });
 
-  const pending = new Map(); // identificador -> primera vez visto (ms)
+  const pending = new Map(); // identificador (del log) -> { firstSeen, usuario, fecha }
   const resolvedIds = new Set(); // ya procesados: ignora si el log repite la misma linea
   let resolving = false;
   let debounceTimer = null;
@@ -51,9 +73,9 @@ export function createMovementWatcher(env, { onResolved, onLog } = {}) {
 
   function checkLog() {
     for (const line of tailer.readNewLines()) {
-      const identificador = matchMovimientoLine(line, warehouse);
-      if (!identificador || resolvedIds.has(identificador) || pending.has(identificador)) continue;
-      pending.set(identificador, Date.now());
+      const match = matchMovimientoLine(line, warehouse);
+      if (!match || resolvedIds.has(match.identificador) || pending.has(match.identificador)) continue;
+      pending.set(match.identificador, { firstSeen: Date.now(), usuario: match.usuario, fecha: match.fecha });
     }
     if (pending.size > 0) scheduleResolve();
   }
@@ -72,19 +94,24 @@ export function createMovementWatcher(env, { onResolved, onLog } = {}) {
     try {
       const rows = await client.callProc('p_visorMovimiento', 'SELECT', {});
       const byIdentificador = new Map();
+      const byUserFecha = new Map();
       for (const r of rows) {
         const id = String(r.identificador ?? '').trim();
         if (id) byIdentificador.set(id, r);
+        const usuarioM = String(r.usuarioM ?? '').trim();
+        const fecha = String(r.fecha ?? '').trim();
+        if (usuarioM && fecha) byUserFecha.set(`${usuarioM}@${fecha}`, r);
       }
       const now = Date.now();
-      for (const [identificador, firstSeen] of pending) {
-        const row = byIdentificador.get(identificador);
+      for (const [identificador, { firstSeen, usuario, fecha }] of pending) {
+        const row = byIdentificador.get(identificador) ?? (usuario && fecha ? byUserFecha.get(`${usuario}@${fecha}`) : undefined);
         if (row) {
           pending.delete(identificador);
           resolvedIds.add(identificador);
           if (resolvedIds.size > 500) resolvedIds.delete(resolvedIds.values().next().value);
           onResolved?.({
             identificador,
+            usuario,
             hu: row.hu || null,
             origen: row.ubiOrigen || '',
             destino: row.ubiDestino || '',
@@ -95,7 +122,7 @@ export function createMovementWatcher(env, { onResolved, onLog } = {}) {
           });
         } else if (now - firstSeen > giveUpMs) {
           pending.delete(identificador);
-          onLog?.(`identificador ${identificador} no aparecio en p_visorMovimiento tras ${Math.round(giveUpMs / 1000)}s, se descarta`);
+          onLog?.(`identificador ${identificador} (usuario ${usuario ?? '?'}) no aparecio en p_visorMovimiento tras ${Math.round(giveUpMs / 1000)}s, se descarta`);
         }
       }
     } catch (err) {

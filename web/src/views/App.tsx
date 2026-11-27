@@ -1,7 +1,7 @@
 import { Scene } from './Scene'
 import { Header } from './Header'
 import { LeftPanel } from './LeftPanel'
-import { RightPanel } from './RightPanel'
+import { PalletPanel, RightPanel } from './RightPanel'
 import { CameraBar } from './CameraBar'
 import { useWarehouseController } from '../controllers/useWarehouseController'
 
@@ -18,15 +18,15 @@ export default function App() {
       </div>
     )
   }
-  if (!data) return <div className="center">Cargando bodega…</div>
+  if (!data) return <div className="center">Cargando Aza Logistics…</div>
 
   const b = data.layout.building
   const area = b ? Math.round((b.x1 - b.x0) * (b.z1 - b.z0)) : 0
   const modeLabel = data.mode === 'demo' ? 'simulación' : data.mode === 'events' ? 'eventos reales' : 'SQL Server'
-  const subtitle = `Bodega en vivo${area ? ` · ${area.toLocaleString('es-CL')} m²` : ''} · ${modeLabel}`
+  const subtitle = `Aza Logistcis en vivo${area ? ` · ${area.toLocaleString('es-CL')} m²` : ''} · ${modeLabel}`
 
   return (
-    <div className={c.selected ? 'app has-right' : 'app'}>
+    <div className={c.selected || c.selectedPallet ? 'app has-right' : 'app'}>
       <div className="stage">
         <Scene
           layout={data.layout}
@@ -41,6 +41,7 @@ export default function App() {
           camera={c.camera}
           onSelect={c.setSelectedId}
           onHover={c.setHovered}
+          onSelectPallet={c.onSelectPallet}
         />
       </div>
 
@@ -84,6 +85,7 @@ export default function App() {
           onClose={() => c.setSelectedId(null)}
         />
       )}
+      {c.selectedPallet && <PalletPanel pallet={c.selectedPallet} onClose={() => c.setSelectedPalletId(null)} />}
 
       <CameraBar view={c.view} onView={c.setView} onZoom={c.zoom} />
     </div>

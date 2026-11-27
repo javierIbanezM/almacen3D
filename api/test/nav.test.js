@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createNav, buildFrontLayout, aisleX, bayZ, MOUTH_Z, TRUCK_Z, TRUCK_LEN, truckSlotXZ, DOCK_WALL_Z, RACK_Z0, SIDE_OFF, BUF_PITCH, AISLE_GAP } from '../src/models/world.js';
+import { createNav, buildFrontLayout, aisleX, bayZ, MOUTH_Z, TRUCK_Z, TRUCK_LEN, truckSlotXZ, DOCK_WALL_Z, RACK_Z0, SIDE_OFF, BUF_PITCH, AISLE_GAP, PLAYA_Z0, PLAYA_D } from '../src/models/world.js';
 import { TRUCK_TIMEOUT, createDemoSource } from '../src/models/sources/demoSource.js';
 
 const aisles = 8;
@@ -45,8 +45,9 @@ test('la pared de muelles no se puede cruzar fuera de las puertas', () => {
 });
 
 test('cada muelle tiene su playa de 33 palets en vertical, alineada con el camion, con huecos de maniobra', () => {
-  assert.equal(front.playas.length, front.docks.length);
-  for (const p of front.playas) {
+  const dockPlayas = front.playas.filter((p) => p.dock);
+  assert.equal(dockPlayas.length, front.docks.length);
+  for (const p of dockPlayas) {
     const dock = front.docks.find((d) => d.id === p.dock);
     assert.equal(p.cols * p.rows, 33, 'caben 33 palets europeos');
     assert.equal(p.cols, 3);
@@ -69,7 +70,8 @@ test('10 muelles reales M5..M14 y playas 201..210, con el numero mas bajo en el 
   assert.equal(front.docks.length, 10, 'solo 10 puertas de muelle');
   const nums = front.docks.map((d) => d.num).sort((a, b) => a - b);
   assert.deepEqual(nums, Array.from({ length: 10 }, (_, i) => i + 5));
-  const playaIds = front.playas.map((p) => Number(p.id)).sort((a, b) => a - b);
+  const dockPlayas = front.playas.filter((p) => p.dock);
+  const playaIds = dockPlayas.map((p) => Number(p.id)).sort((a, b) => a - b);
   assert.deepEqual(playaIds, Array.from({ length: 10 }, (_, i) => 201 + i));
   // M5/201 esta en el extremo de mayor x (el mismo extremo que el pasillo A, ver aisleLetter en domain.js).
   const byNum = new Map(front.docks.map((d) => [d.num, d]));
@@ -77,7 +79,7 @@ test('10 muelles reales M5..M14 y playas 201..210, con el numero mas bajo en el 
   const minX = Math.min(...front.docks.map((d) => d.x));
   assert.ok(Math.abs(byNum.get(5).x - maxX) < 0.01, 'M5 esta en el extremo de mayor x');
   assert.ok(Math.abs(byNum.get(14).x - minX) < 0.01, 'M14 esta en el extremo de mayor x opuesto');
-  const playaByNum = new Map(front.playas.map((p) => [Number(p.id), front.docks.find((d) => d.id === p.dock)]));
+  const playaByNum = new Map(dockPlayas.map((p) => [Number(p.id), front.docks.find((d) => d.id === p.dock)]));
   assert.equal(playaByNum.get(201), byNum.get(5), 'la playa 201 es la del muelle M5');
   assert.equal(playaByNum.get(210), byNum.get(14), 'la playa 210 es la del muelle M14');
 });
@@ -102,15 +104,33 @@ test('las playas y las zonas de entrada/salida de pasillo son mercancia: una rut
   }
 });
 
-test('hay un pilar cada 2 muelles, exactamente entre 202-203, 204-205, 206-207 y 208-209', () => {
-  assert.equal(front.pillars.length, 4);
-  const xOfPlaya = new Map(front.playas.map((p) => [Number(p.id), front.docks.find((d) => d.id === p.dock).x]));
+test('hay un pilar cada 2 muelles, exactamente entre 202-203, 204-205, 206-207 y 208-209, mas uno junto a la playa 210 (sin pareja)', () => {
+  assert.equal(front.pillars.length, 5);
+  const xOfPlaya = new Map(front.playas.filter((p) => p.dock).map((p) => [Number(p.id), front.docks.find((d) => d.id === p.dock).x]));
   const expectedPairs = [[202, 203], [204, 205], [206, 207], [208, 209]];
-  const pillarXs = front.pillars.map((p) => p.x).sort((a, b) => a - b);
+  const paired = front.pillars.filter((p) => p.id !== 'PIL-210');
+  assert.equal(paired.length, 4);
+  const pillarXs = paired.map((p) => p.x).sort((a, b) => a - b);
   const expectedXs = expectedPairs.map(([a, b]) => (xOfPlaya.get(a) + xOfPlaya.get(b)) / 2).sort((a, b) => a - b);
   for (let i = 0; i < 4; i++) assert.ok(Math.abs(pillarXs[i] - expectedXs[i]) < 0.01, `pilar ${i} no coincide (${pillarXs[i]} vs ${expectedXs[i]})`);
   // Los pilares son obstaculos solidos: nadie puede cruzarlos caminando.
   for (const p of front.pillars) assert.equal(nav.isWalkable(p.x, p.z), false, `el pilar en x=${p.x} deberia bloquear el paso`);
+  // Cada pilar lleva dos mini-playas de 5 huecos (hacia los camiones "B" y hacia el interior "A").
+  assert.equal(front.pillarSlots.length, 10);
+  for (const s of front.pillarSlots) assert.equal(s.cols * s.rows, 5);
+  // Por defecto (demo/events) el pilar va junto a la pared del muelle, fuera de la playa: su simulacion
+  // generica no sabe rodearlo si esta dentro, y sus operarios chocarian con el.
+  for (const p of front.pillars) assert.ok(p.z < PLAYA_Z0, 'el pilar por defecto debe quedar antes de la playa, no dentro');
+});
+
+test('con pillarsAtPlayaMid (solo lo pide el modo sql) el pilar va en el centro de la playa, no junto al muelle', () => {
+  const f = buildFrontLayout(aisles, bays, { pillarsAtPlayaMid: true });
+  const midZ = PLAYA_Z0 + PLAYA_D / 2;
+  for (const p of f.pillars) assert.ok(Math.abs(p.z - midZ) < 0.01, `pilar en z=${p.z}, esperado ${midZ}`);
+  // Las dos mini-playas de cada pilar quedan dentro del rango de profundidad de la playa (no se salen).
+  for (const s of f.pillarSlots) {
+    assert.ok(s.z >= PLAYA_Z0 - 0.01 && s.z + s.d <= PLAYA_Z0 + PLAYA_D + 0.01, `mini-playa ${s.id} se sale del rango de la playa`);
+  }
 });
 
 test('escala completa (34 racks x 66 bahias): rutas validas y zona de bultos solida', () => {

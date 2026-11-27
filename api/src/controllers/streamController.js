@@ -1,10 +1,20 @@
-import { renderSse, renderUpdate } from '../views/warehouseView.js';
+import { renderEntitiesTick, renderSse, renderUpdate } from '../views/warehouseView.js';
 
-/** CONTROLADOR de tiempo real: gestiona clientes SSE y difunde los cambios del modelo. */
+const ENTITIES_TICK_MS = 250;
+
+/**
+ * CONTROLADOR de tiempo real: gestiona clientes SSE y difunde los cambios del modelo.
+ *
+ * Dos ritmos distintos: `tick` (cada `pollMs`, como mucho 1 vez/seg en SOURCE=sql) consulta la base de
+ * datos y manda las posiciones que cambiaron; `entitiesTick` (cada 250 ms, no toca la base de datos, solo
+ * lee el estado en memoria de los NPCs) manda solo su posicion, para que el movimiento se vea fluido en el
+ * navegador aunque la base de datos no se pueda consultar mas de 1 vez por segundo.
+ */
 export function createStreamController(model, pollMs) {
   const clients = new Set();
   let polling = false;
   let timer = null;
+  let entitiesTimer = null;
 
   return {
     connect(req, res) {
@@ -31,11 +41,19 @@ export function createStreamController(model, pollMs) {
       }
     },
 
+    entitiesTick() {
+      if (clients.size === 0) return;
+      const msg = renderSse('entities', renderEntitiesTick(model));
+      for (const c of clients) c.write(msg);
+    },
+
     start() {
       timer = setInterval(() => void this.tick(), pollMs);
+      entitiesTimer = setInterval(() => this.entitiesTick(), ENTITIES_TICK_MS);
     },
     stop() {
       if (timer) clearInterval(timer);
+      if (entitiesTimer) clearInterval(entitiesTimer);
     },
   };
 }

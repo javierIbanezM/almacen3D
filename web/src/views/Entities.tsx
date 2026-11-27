@@ -180,8 +180,11 @@ export function AisleZones({ layout }: { layout: Layout }) {
   )
 }
 
+// En playa, para distinguirlos mejor: expedición (salida, S2xx) en rojo, preaviso (entrada, E2xx) en verde.
+const PLAYA_PALLET_COLOR: Partial<Record<PalletItem['kind'], string>> = { des: '#ef4444', rec: '#22c55e' }
+
 /** Un palet en playa o en una zona de pasillo. Si cambia de hueco (la cola avanza) se desliza hasta el nuevo. */
-function PalletModel({ pallet }: { pallet: PalletItem }) {
+function PalletModel({ pallet, onSelect }: { pallet: PalletItem; onSelect?: (p: PalletItem) => void }) {
   const g = useRef<THREE.Group>(null)
   const start = useRef<[number, number, number]>([pallet.x, 0, pallet.z]).current
   useFrame((_, dt) => {
@@ -191,17 +194,27 @@ function PalletModel({ pallet }: { pallet: PalletItem }) {
     g.current.position.z += (pallet.z - g.current.position.z) * k
   })
   return (
-    <group ref={g} position={start}>
-      <PalletLoad seed={pallet.id} h={0.85} lite />
+    <group
+      ref={g}
+      position={start}
+      onClick={
+        onSelect &&
+        ((e) => {
+          e.stopPropagation()
+          onSelect(pallet)
+        })
+      }
+    >
+      <PalletLoad seed={pallet.id} h={0.85} lite color={PLAYA_PALLET_COLOR[pallet.kind]} />
     </group>
   )
 }
 
-export function Pallets({ pallets }: { pallets: PalletItem[] }) {
+export function Pallets({ pallets, onSelect }: { pallets: PalletItem[]; onSelect?: (p: PalletItem) => void }) {
   return (
     <>
       {pallets.map((p) => (
-        <PalletModel key={p.id} pallet={p} />
+        <PalletModel key={p.id} pallet={p} onSelect={onSelect} />
       ))}
     </>
   )

@@ -20,16 +20,17 @@ const cartonMats = CARTONS.map((c) => new THREE.MeshStandardMaterial({ color: c,
  * `lite` (2 mallas con materiales compartidos) se usa para los muchos palets de playas y remolques;
  * la version completa (tablas, travesanos y film retractil) solo para los que lleva una maquina.
  */
-export function PalletLoad({ seed = '', h = 0.8, lite = false }: { seed?: string; h?: number; lite?: boolean }) {
-  const c = CARTONS[hash(seed) % CARTONS.length]
+export function PalletLoad({ seed = '', h = 0.8, lite = false, color }: { seed?: string; h?: number; lite?: boolean; color?: string }) {
+  const c = color ?? CARTONS[hash(seed) % CARTONS.length]
   if (lite) {
     return (
       <group>
         <mesh position={[0, 0.06, 0]} material={woodMat}>
           <boxGeometry args={[0.8, 0.12, 1.2]} />
         </mesh>
-        <mesh position={[0, 0.12 + h / 2, 0]} material={cartonMats[hash(seed) % cartonMats.length]}>
+        <mesh position={[0, 0.12 + h / 2, 0]} material={color ? undefined : cartonMats[hash(seed) % cartonMats.length]}>
           <boxGeometry args={[0.76, h, 1.14]} />
+          {color && <meshStandardMaterial color={color} roughness={0.9} />}
         </mesh>
       </group>
     )
@@ -56,7 +57,7 @@ export function PalletLoad({ seed = '', h = 0.8, lite = false }: { seed?: string
       </mesh>
       <mesh position={[0, 0.125 + h * 0.75, 0]}>
         <boxGeometry args={[0.74, h * 0.5, 1.12]} />
-        <meshStandardMaterial color={CARTONS[(hash(seed) + 2) % CARTONS.length]} roughness={0.9} />
+        <meshStandardMaterial color={color ?? CARTONS[(hash(seed) + 2) % CARTONS.length]} roughness={0.9} />
       </mesh>
       <mesh position={[0, 0.125 + h / 2, 0]}>
         <boxGeometry args={[0.775, h + 0.01, 1.165]} />

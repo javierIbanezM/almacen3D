@@ -3,7 +3,7 @@ import { positionColor } from '../models/colors'
 import { MODULE, aisleLetter } from '../models/geometry'
 import type { ColorContext } from '../models/colors'
 import { STATUS_COLOR, STATUS_LABEL } from '../models/types'
-import type { Pos, Proposal } from '../models/types'
+import type { PalletItem, Pos, Proposal } from '../models/types'
 
 interface RightPanelProps {
   selected: Pos
@@ -106,6 +106,39 @@ export function RightPanel({ selected: p, rackPositions, levels, aisles, colorCt
 
       <Grid title="Bloque frontal · cerca del andén" cells={front} levels={levels} colorCtx={colorCtx} selectedId={p.id} onSelect={onSelect} />
       <Grid title="Bloque posterior" cells={back} levels={levels} colorCtx={colorCtx} selectedId={p.id} onSelect={onSelect} />
+    </aside>
+  )
+}
+
+// En playa, el tipo depende de si la ubicacion real empieza por "E" (preaviso, entrada) o "S" (expedicion, salida).
+const PALLET_KIND_LABEL: Record<PalletItem['kind'], string> = {
+  rec: 'Preaviso (playa, entrada)',
+  des: 'Expedición (playa, salida)',
+  in: 'Cabecera · entrada',
+  out: 'Cabecera · salida',
+}
+
+/** Ficha de un palet que no es de rack (en una playa o en la cabecera de un pasillo). */
+export function PalletPanel({ pallet, onClose }: { pallet: PalletItem; onClose: () => void }) {
+  return (
+    <aside className="hud right glass panel">
+      <div className="panel-head">
+        <div>
+          <h2>{PALLET_KIND_LABEL[pallet.kind]}</h2>
+          <span className="muted">{pallet.where} · hueco {pallet.slot + 1}</span>
+        </div>
+        <button className="close" aria-label="Cerrar" onClick={onClose}>×</button>
+      </div>
+      <div className="card">
+        <div className="card-title"><b>{pallet.id}</b></div>
+        <dl>
+          <dt>Cliente</dt><dd>{pallet.client ?? '—'}</dd>
+          <dt>SKU</dt><dd>{pallet.sku ?? pallet.label ?? '—'}</dd>
+          <dt>Producto</dt><dd>{pallet.desc ?? '—'}</dd>
+          <dt>Cantidad</dt><dd>{pallet.qty ?? '—'}</dd>
+          <dt>Lote</dt><dd>{pallet.lot ?? '—'}</dd>
+        </dl>
+      </div>
     </aside>
   )
 }

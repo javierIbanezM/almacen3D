@@ -671,7 +671,7 @@ export function createDemoSource({ aisles, bays, levels }) {
         rot: round(t.heading + Math.PI), state: t.state, capacity: t.capacity, loaded: t.kind === 'carga' ? t.inside.size : t.capacity - t.inside.size,
         remaining: t.kind === 'descarga' ? t.inside.size : t.capacity - t.inside.size, inside: [...t.inside], time: round(t.time),
       })),
-      pallets: [...pallets.values()].filter((p) => !p.hidden).map((p) => ({ id: p.id, kind: palletKind(p), where: p.where, slot: p.slot, x: round(p.x), z: round(p.z), label: p.label, alta: p.alta })),
+      pallets: [...pallets.values()].filter((p) => !p.hidden).map((p) => ({ id: p.id, kind: palletKind(p), where: p.where, slot: p.slot, x: round(p.x), z: round(p.z), label: p.label, alta: p.alta, sku: p.item?.sku ?? null, desc: p.item?.desc ?? null, client: p.item?.client ?? null, qty: p.qty ?? 0, lot: p.lot ?? null })),
     }),
     getOps: () => ({
       trucksDocked: trucks.filter((t) => t.state === 'docked').length,
@@ -693,7 +693,7 @@ export function createDemoSource({ aisles, bays, levels }) {
         spawnTruck();
       }
       [...trucks].forEach((t) => stepTruck(t, dt));
-      workers.forEach((w) => stepWorker(w, dt));
+      workers.forEach((w) => stepWorker(w, dt, workers));
       return [...changedBuffer.values()];
     },
   };
