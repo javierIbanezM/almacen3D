@@ -93,6 +93,8 @@ export interface Worker {
   carrying: boolean
   fork: number
   lateral: number
+  /** Transpaleta aparcada sin conductor (su operario esta recepcionando a pie). */
+  parked?: boolean
 }
 
 export interface Truck {
@@ -167,8 +169,9 @@ export interface UpdateEvent {
 }
 
 /** Evento rapido (cada 250 ms, sin tocar la base de datos): solo la posicion de los NPCs. */
+/** Evento rapido (cada 250 ms): solo lo que se mueve. Los palets llegan con el evento `update`. */
 export interface EntitiesTickEvent {
-  entities: Entities
+  entities: Pick<Entities, 'workers' | 'trucks'>
 }
 
 export const STATUS_LABEL: Record<Status, string> = {

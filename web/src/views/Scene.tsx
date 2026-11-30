@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
-import { Html, OrbitControls } from '@react-three/drei'
+import { Html, MapControls } from '@react-three/drei'
 import * as THREE from 'three'
 import { BAY_W, LEVEL_H, MODULE, RACK_Z0, SIDE_OFF, SLOT_SIZE, aisleX, bayZ, slotPosition } from '../models/geometry'
 import { positionColor } from '../models/colors'
@@ -9,7 +9,7 @@ import { STATUS_LABEL } from '../models/types'
 import type { ColorContext } from '../models/colors'
 import type { Entities, Layout, PalletItem, Pos } from '../models/types'
 import type { CameraCommand } from '../controllers/useWarehouseController'
-import { AisleZones, Front, Pallets } from './Entities'
+import { AisleZones, Front, Pallets, dockOpsKey } from './Entities'
 import { TruckModel, WorkerModel } from './Vehicles'
 import { Environment } from './Environment'
 
@@ -264,6 +264,10 @@ function Boxes({ positions, filter, colorCtx, lightEmpty, onSelect, onHover }: B
   )
 }
 
+// Memorizados: el evento rapido (cada 250 ms) no cambia ni el layout ni las ubicaciones de estanteria.
+const RacksMemo = memo(Racks)
+const BoxesMemo = memo(Boxes)
+
 interface OrbitLike {
   target: THREE.Vector3
   update: () => void
@@ -324,9 +328,9 @@ export function Scene(props: SceneProps) {
       <directionalLight position={[cx + 40, 70, cz - 30]} intensity={1.1} />
 
       <Environment layout={layout} />
-      <Racks layout={layout} />
-      <Front layout={layout} pallets={entities.pallets} />
-      <Boxes positions={positions} filter={filter} colorCtx={colorCtx} lightEmpty={lightEmpty} onSelect={onSelect} onHover={onHover} />
+      <RacksMemo layout={layout} />
+      <Front layout={layout} pallets={entities.pallets} dockOps={dockOpsKey(entities.trucks)} />
+      <BoxesMemo positions={positions} filter={filter} colorCtx={colorCtx} lightEmpty={lightEmpty} onSelect={onSelect} onHover={onHover} />
       <AisleZones layout={layout} />
       <Pallets pallets={entities.pallets} onSelect={onSelectPallet} />
       {entities.trucks.map((t) => (
@@ -335,7 +339,7 @@ export function Scene(props: SceneProps) {
       {entities.workers
         .filter((w) => showCranes || w.role !== 'trilateral')
         .map((w) => (
-          <WorkerModel key={w.id} worker={w} levels={layout.levels} aisles={layout.aisles} />
+          <WorkerModel key={w.id} worker={w} levels={layout.levels} />
         ))}
 
       {selected && (
@@ -354,7 +358,9 @@ export function Scene(props: SceneProps) {
         </Html>
       )}
 
-      <OrbitControls makeDefault target={center} maxPolarAngle={Math.PI / 2.02} minDistance={2} maxDistance={size * 3} />
+      {/* MapControls: botón izquierdo arrastra para desplazarse por el mapa (en vez de orbitar), botón derecho
+          orbita, rueda del ratón para zoom -- para poder llegar con precision a un punto exacto del almacen. */}
+      <MapControls makeDefault target={center} maxPolarAngle={Math.PI / 2.02} minDistance={2} maxDistance={size * 3} />
       <CameraRig cmd={camera} />
     </Canvas>
   )

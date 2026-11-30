@@ -23,6 +23,16 @@ export function aisleLetter(aisle: number, totalAisles: number): string {
   return i < 26 ? String.fromCharCode(65 + i) : String.fromCharCode(64 + Math.floor(i / 26)) + String.fromCharCode(65 + (i % 26))
 }
 
+/**
+ * Letra real de una cara de estanteria, la misma que va en la ubicacion ("602A0980101" -> cara A). Cada calle
+ * tiene dos caras con letra propia: la calle junto al muelle M5 es A (izquierda) y B (derecha), la siguiente
+ * C/D, etc. (ver decodeFaceLetter en api/src/models/sources/sqlSource.js, que hace la conversion inversa).
+ */
+export function faceLetter(aisle: number, side: number, totalAisles: number): string {
+  const i = (totalAisles - 1 - aisle) * 2 + (side ? 0 : 1)
+  return i < 26 ? String.fromCharCode(65 + i) : String.fromCharCode(64 + Math.floor(i / 26)) + String.fromCharCode(65 + (i % 26))
+}
+
 /** Lado visto desde la trilateral al entrar al pasillo: 0 = derecha (D), 1 = izquierda (I). */
 export const sideLetter = (side: number): string => (side ? 'I' : 'D')
 

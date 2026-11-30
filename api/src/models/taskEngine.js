@@ -55,11 +55,19 @@ export function createTaskEngine(nav) {
   // estable por `id` (en vez de por quien "llego primero" o por distancia al objetivo, que puede empatar o
   // cambiar de un tick a otro): evita que se bloqueen el uno al otro para siempre (un ciclo A espera a B
   // espera a A), a costa de que el de id "mayor" sea siempre el que ceda el paso si los dos coinciden ahi.
+  // Solo se espera si el siguiente paso va HACIA el otro: alejarse o apartarse siempre se puede (si no, uno parado
+  // junto a la boca de un pasillo dejaba a la trilateral clavada sin poder ni salir en direccion contraria).
   const MIN_WORKER_GAP = 1.3;
   function blockedByOther(w, others) {
+    const next = w.path[0];
+    if (!next) return false;
+    const dx = next.x - w.x;
+    const dz = next.z - w.z;
     for (const o of others) {
       if (o === w || o.x == null || String(o.id) >= String(w.id)) continue;
-      if (Math.hypot(o.x - w.x, o.z - w.z) < MIN_WORKER_GAP) return true;
+      const ox = o.x - w.x;
+      const oz = o.z - w.z;
+      if (Math.hypot(ox, oz) < MIN_WORKER_GAP && ox * dx + oz * dz > 0) return true;
     }
     return false;
   }

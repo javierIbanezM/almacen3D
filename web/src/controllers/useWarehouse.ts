@@ -57,20 +57,29 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
           const tick: EntitiesTickEvent = JSON.parse((ev as MessageEvent).data)
           const now = performance.now() / 1000
           if (lastMsg.current) {
-            ema.current = ema.current * 0.8 + (now - lastMsg.current) * 0.2
+            // Un hueco largo (API reiniciado, VPN cortada) no es el ritmo normal: sin este tope inflaba la media y los
+            // NPC pasaban un buen rato moviendose a camara lenta tras reconectar.
+            const gap = Math.min(now - lastMsg.current, 1)
+            ema.current = ema.current * 0.8 + gap * 0.2
             setTickSeconds(ema.current)
           }
           lastMsg.current = now
-          setData((prev) => (prev ? { ...prev, entities: tick.entities } : prev))
+          // Conserva los palets del ultimo `update` (este evento solo trae NPCs y camiones).
+          setData((prev) => (prev ? { ...prev, entities: { ...prev.entities, ...tick.entities } } : prev))
         })
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : 'Error de conexion con la API')
+        if (cancelled) return
+        setError(e instanceof Error ? e.message : 'Error de conexion con la API')
+        // API caido o arrancando (reinicio, VPN cortada): se reintenta solo, sin tener que recargar la pagina.
+        retryTimer = setTimeout(() => void start(), 3000)
       }
     }
 
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
     void start()
     return () => {
       cancelled = true
+      clearTimeout(retryTimer)
       source?.close()
     }
   }, [])

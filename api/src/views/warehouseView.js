@@ -14,8 +14,15 @@ export const renderUpdate = (model, changed) => ({
   kpis: model.kpis(),
 });
 
-/** Solo las posiciones de los NPCs (sin tocar la base de datos): para animarlos fluido entre sondeos lentos. */
-export const renderEntitiesTick = (model) => ({ entities: model.entities() });
+/**
+ * Solo lo que se mueve (NPCs y camiones), sin tocar la base de datos: para animarlos fluido entre sondeos lentos.
+ * Los palets de cabeceras y playas no van aqui: solo cambian con el sondeo (evento `update`), y reenviarlos 4 veces
+ * por segundo multiplicaba el tamaño de cada mensaje y obligaba al navegador a redibujarlos sin motivo.
+ */
+export const renderEntitiesTick = (model) => {
+  const { workers, trucks } = model.entities();
+  return { entities: { workers, trucks } };
+};
 
 export const renderHealth = (model) => ({ ok: true, mode: model.mode });
 

@@ -21,6 +21,15 @@ export function logLineTimestamp(line) {
 }
 
 /**
+ * Procedimientos cuyo MOVIMIENTO es un REGISTRO en el WMS, no un transporte: el palet no se mueve fisicamente.
+ * Confirmado en produccion (30-nov-2026): en p_wm_recepcionSoloHU el operario escanea uno a uno los HU que la
+ * descarga ya dejo en la playa (E209...) y LUX los pasa de RECEPCION_BLOQUE_1 (zona virtual) a esa playa; todos
+ * comparten el identificador de la recepcion. Animarlos como transpaleta desde la puerta externa era falso; el
+ * palet aparece en su hueco de playa solo con el stock (ver playaBoard.sync).
+ */
+const REGISTRO_SIN_TRANSPORTE = new Set(['p_wm_recepcionsolohu', 'p_wm_recepcion', 'p_wm_regularizar']);
+
+/**
  * Si la linea es `exec p_wm_... @estado='MOVIMIENTO' ... @almacen='<warehouse>' ...`, devuelve su identificador,
  * el usuario (`@usuario=`) y la hora de la propia linea; si no, null.
  *
@@ -31,12 +40,119 @@ export function logLineTimestamp(line) {
  * hora de esta linea de log).
  */
 export function matchMovimientoLine(line, warehouse) {
-  if (!/exec p_wm_\w+/i.test(line)) return null;
+  const proc = /exec (p_wm_\w+)/i.exec(line)?.[1]?.toLowerCase();
+  if (!proc || REGISTRO_SIN_TRANSPORTE.has(proc)) return null;
   if ((extractParam(line, 'estado') ?? '').toUpperCase() !== 'MOVIMIENTO') return null;
   if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
   const identificador = extractParam(line, 'identificador');
   if (!identificador) return null;
   return { identificador, usuario: extractParam(line, 'usuario') ?? null, fecha: logLineTimestamp(line) };
+}
+
+const TRILATERAL_PROC = { p_wm_trilateral: 'menu', p_wm_trilateralubicar: 'ubicar', p_wm_trilateralpicking: 'picking', p_wm_trilateralreponer: 'reponer' };
+
+/**
+ * Un paso de una tarea de trilateral del almacen vigilado, o null. Solo Ubicar, Picking y Reponer mueven
+ * palets; `p_wm_trilateral` a secas es el menu (pasillo, INICIAR_TAREA: solo sirve para saber que empieza una
+ * tarea nueva en ese terminal) y `p_wm_trilateralAbastecer` nunca llega a MOVIMIENTO en produccion (el
+ * operario entra y vuelve atras), asi que se ignora.
+ */
+export function parseTrilateralStep(line, warehouse) {
+  const m = /exec (p_wm_trilateral\w*)/i.exec(line);
+  const proc = m && TRILATERAL_PROC[m[1].toLowerCase()];
+  if (!proc) return null;
+  if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
+  return {
+    proc,
+    estado: (extractParam(line, 'estado') ?? '').toUpperCase(),
+    valor: (extractParam(line, 'valor') ?? '').trim().toUpperCase(),
+    usuario: extractParam(line, 'usuario') ?? null,
+    terminal: extractParam(line, 'terminal') ?? null,
+    identificador: extractParam(line, 'identificador') ?? null,
+    fecha: logLineTimestamp(line),
+  };
+}
+
+/**
+ * Un paso de una RECEPCION (alta de los palets que ha dejado una descarga) del almacen vigilado, o null. Solo
+ * interesan el inicio del albaran (p_wm_recepcionListado INICIAR_ALBARAN) y cada palet confirmado
+ * (p_wm_recepcionSoloHU / p_wm_recepcion MOVIMIENTO, con el HU en @valor). LUX llama "albaran" al
+ * @identificador de la recepcion (p.ej. 18981): es el mismo en todos sus pasos.
+ */
+export function parseRecepcionStep(line, warehouse) {
+  const m = /exec (p_wm_recepcion\w*) @estado='([A-Z_]+)'/i.exec(line);
+  if (!m) return null;
+  const proc = m[1].toLowerCase();
+  const estado = m[2].toUpperCase();
+  const start = proc === 'p_wm_recepcionlistado' && estado === 'INICIAR_ALBARAN';
+  const pallet = (proc === 'p_wm_recepcionsolohu' || proc === 'p_wm_recepcion') && estado === 'MOVIMIENTO';
+  if (!start && !pallet) return null;
+  if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
+  const albaran = extractParam(line, 'identificador') || null;
+  if (!albaran) return null;
+  return {
+    kind: start ? 'inicio' : 'palet',
+    albaran,
+    hu: pallet ? (extractParam(line, 'valor') ?? '').trim() || null : null,
+    usuario: extractParam(line, 'usuario') ?? null,
+  };
+}
+
+const TRAEDOR_PROC = { p_wm_traedor: 'menu', p_wm_traedortraer: 'traer' };
+
+/** Un paso de una tarea de "Traer" (p_wm_traedorTraer, o su menu p_wm_traedor) del almacen vigilado, o null. */
+export function parseTraedorStep(line, warehouse) {
+  const m = /exec (p_wm_traedor\w*)/i.exec(line);
+  const proc = m && TRAEDOR_PROC[m[1].toLowerCase()];
+  if (!proc) return null;
+  if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
+  return {
+    proc,
+    estado: (extractParam(line, 'estado') ?? '').toUpperCase(),
+    valor: (extractParam(line, 'valor') ?? '').trim().toUpperCase(),
+    usuario: extractParam(line, 'usuario') ?? null,
+    terminal: extractParam(line, 'terminal') ?? null,
+    identificador: extractParam(line, 'identificador') ?? null,
+  };
+}
+
+/**
+ * Reconstruye los movimientos de "Traer" (transpaleta: lleva un palet a una cabecera, a una playa o fuera de
+ * este almacen) directamente del log, sin depender de p_visorMovimiento (lento y con un tope de 1000 filas, asi
+ * que en horas de mucha actividad el movimiento se le escapaba). Secuencia real (produccion, 30-nov-2026):
+ *
+ *   HU (el PALET escaneado, no su ubicacion; puede escanear varios y vale el ultimo)
+ *   [CANTIDAD, CONTENEDOR si es una parte del palet] -> UBICACION (destino: CAB2..., S2xx, S1xx, CAB3...)
+ *   -> MOVIMIENTO
+ *
+ * Se emite en el MOVIMIENTO con el HU y el destino; el ORIGEN lo pone quien lo recibe, buscando ese HU en el
+ * stock que tiene en memoria. Los pasos se agrupan por terminal; INICIAR_TAREA del menu empieza otra tarea.
+ */
+export function createTraedorTracker({ onMove, staleMs = 15 * 60_000 }) {
+  const byTerminal = new Map();
+  return function step(s, now = Date.now()) {
+    for (const [k, t] of byTerminal) if (now - t.at > staleMs) byTerminal.delete(k);
+    const key = s.terminal ?? s.usuario ?? '?';
+    if (s.proc === 'menu') {
+      if (s.estado === 'INICIAR_TAREA') byTerminal.delete(key);
+      return false;
+    }
+    let t = byTerminal.get(key);
+    if (!t) {
+      t = { hu: null, destino: null, qty: 0, at: now };
+      byTerminal.set(key, t);
+    }
+    t.at = now;
+    if (s.estado === 'HU' && s.valor) t.hu = s.valor;
+    else if (s.estado === 'CANTIDAD') t.qty = Number(s.valor) || 0;
+    else if (s.estado === 'UBICACION' && s.valor) t.destino = s.valor;
+    else if (s.estado === 'MOVIMIENTO') {
+      byTerminal.delete(key);
+      if (!t.hu || !t.destino || !s.identificador) return false;
+      return onMove({ identificador: s.identificador, usuario: s.usuario, hu: t.hu, destino: t.destino, qty: t.qty }) === true;
+    }
+    return false;
+  };
 }
 
 /**
@@ -49,13 +165,15 @@ export function matchMovimientoLine(line, warehouse) {
  * Si no aparece asi, se busca por usuario + fecha exactos (funciona para "Traer" de cabecera a playa,
  * p_wm_traedorTraer, cuyo identificador de fila siempre viene vacio).
  */
-export function createMovementWatcher(env, { onResolved, onLog } = {}) {
+export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTraedorMove, onRecepcion, onLog } = {}) {
   const warehouse = String(env.LUX_WAREHOUSE ?? '').toUpperCase();
   const pollMs = Number(env.WATCHER_POLL_MS ?? 1000);
   const debounceMs = Number(env.WATCHER_DEBOUNCE_MS ?? 2000);
   const giveUpMs = Number(env.WATCHER_GIVEUP_MS ?? 90_000);
 
-  const tailer = createLogTailer(env.LUX_MOBILE_LOG_PATH);
+  // Desde el FINAL del log: al reiniciar el API no se reprocesan de golpe las tareas ya hechas en el dia (eso
+  // ponia al mismo operario en varias trilaterales a la vez y llenaba p_visorMovimiento de consultas viejas).
+  const tailer = createLogTailer(env.LUX_MOBILE_LOG_PATH, { fromEnd: true });
   const client = createLuxClient({
     baseUrl: env.LUX_BASE_URL,
     username: env.LUX_USERNAME,
@@ -71,8 +189,34 @@ export function createMovementWatcher(env, { onResolved, onLog } = {}) {
   let debounceTimer = null;
   let pollTimer = null;
 
-  function checkLog() {
-    for (const line of tailer.readNewLines()) {
+  function markResolved(identificador) {
+    pending.delete(identificador);
+    resolvedIds.add(identificador);
+    if (resolvedIds.size > 500) resolvedIds.delete(resolvedIds.values().next().value);
+  }
+
+  // "Traer": si quien lo recibe puede animarlo (devuelve true), su MOVIMIENTO ya no va a p_visorMovimiento.
+  const traedorStep = createTraedorTracker({ onMove: (mov) => onTraedorMove?.(mov) === true });
+
+  let checking = false;
+  async function checkLog() {
+    if (checking) return; // la lectura anterior (unidad de red) aun no ha terminado
+    checking = true;
+    let newLines;
+    try {
+      newLines = await tailer.readNewLines();
+    } finally {
+      checking = false;
+    }
+    for (const line of newLines) {
+      // Pasos de trilateral: se animan en vivo paso a paso (ver models/trilateralDriver.js). Si quien los anima
+      // confirma que ya sigue esa tarea, su MOVIMIENTO no se resuelve ademas por p_visorMovimiento.
+      const step = parseTrilateralStep(line, warehouse);
+      if (step && onTrilateralStep?.(step) === true && step.identificador) markResolved(step.identificador);
+      const tStep = !step && parseTraedorStep(line, warehouse);
+      if (tStep && !resolvedIds.has(tStep.identificador) && traedorStep(tStep)) markResolved(tStep.identificador);
+      const rStep = !step && !tStep && parseRecepcionStep(line, warehouse);
+      if (rStep) onRecepcion?.(rStep);
       const match = matchMovimientoLine(line, warehouse);
       if (!match || resolvedIds.has(match.identificador) || pending.has(match.identificador)) continue;
       pending.set(match.identificador, { firstSeen: Date.now(), usuario: match.usuario, fecha: match.fecha });
@@ -106,9 +250,7 @@ export function createMovementWatcher(env, { onResolved, onLog } = {}) {
       for (const [identificador, { firstSeen, usuario, fecha }] of pending) {
         const row = byIdentificador.get(identificador) ?? (usuario && fecha ? byUserFecha.get(`${usuario}@${fecha}`) : undefined);
         if (row) {
-          pending.delete(identificador);
-          resolvedIds.add(identificador);
-          if (resolvedIds.size > 500) resolvedIds.delete(resolvedIds.values().next().value);
+          markResolved(identificador);
           onResolved?.({
             identificador,
             usuario,
@@ -136,8 +278,8 @@ export function createMovementWatcher(env, { onResolved, onLog } = {}) {
   return {
     start() {
       if (pollTimer) return;
-      checkLog();
-      pollTimer = setInterval(checkLog, pollMs);
+      void checkLog();
+      pollTimer = setInterval(() => void checkLog(), pollMs);
     },
     stop() {
       if (pollTimer) clearInterval(pollTimer);

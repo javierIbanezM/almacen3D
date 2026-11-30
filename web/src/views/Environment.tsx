@@ -1,7 +1,7 @@
-import { useLayoutEffect, useMemo, useRef } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef } from 'react'
 import { Tag } from './Tag'
 import * as THREE from 'three'
-import { AISLE_GAP, SIDE_OFF, LEVEL_H, RACK_Z0, aisleLetter, aisleX } from '../models/geometry'
+import { SIDE_OFF, LEVEL_H, RACK_Z0, aisleX, faceLetter } from '../models/geometry'
 import type { Layout } from '../models/types'
 
 const tmp = new THREE.Object3D()
@@ -106,7 +106,7 @@ function BulkZone({ bulk }: { bulk: Layout['bulk'] }) {
 }
 
 /** Suelo, patio, vallado perimetral, muros de la nave, señalizacion horizontal, rotulos de rack y arboles. */
-export function Environment({ layout }: { layout: Layout }) {
+function EnvironmentView({ layout }: { layout: Layout }) {
   const { compound: c, building: b, roads, docks, stalls, aisles, levels } = layout
   const cx = c && b ? (c.x0 + c.x1) / 2 : 0
 
@@ -182,12 +182,11 @@ export function Environment({ layout }: { layout: Layout }) {
 
   if (!c || !b || !roads) return null
   const wallH = 4
-  // Rotulos de estanteria: pasillo-lado (D = derecha, I = izquierda segun entra la trilateral). Los racks de
-  // pasillos contiguos van espalda con espalda, p. ej. "A-I · B-D".
-  const rackLabels: { x: number; text: string }[] = [{ x: aisleX(0) - SIDE_OFF, text: `${aisleLetter(0, aisles)}-D` }]
-  for (let a = 0; a < aisles - 1; a++) rackLabels.push({ x: aisleX(a) + AISLE_GAP / 2, text: `${aisleLetter(a, aisles)}-I · ${aisleLetter(a + 1, aisles)}-D` })
-  rackLabels.push({ x: aisleX(aisles - 1) + SIDE_OFF, text: `${aisleLetter(aisles - 1, aisles)}-I` })
-  const aisleTags = Array.from({ length: aisles }, (_, a) => ({ x: aisleX(a), text: aisleLetter(a, aisles) }))
+  // Rotulo de cada cara de estanteria: solo su letra real, la de la ubicacion (602A..., 602B...).
+  const rackLabels: { x: number; text: string }[] = []
+  for (let a = 0; a < aisles; a++) {
+    for (const side of [0, 1]) rackLabels.push({ x: aisleX(a) + (side ? SIDE_OFF : -SIDE_OFF), text: faceLetter(a, side, aisles) })
+  }
 
   return (
     <>
@@ -271,11 +270,9 @@ export function Environment({ layout }: { layout: Layout }) {
           <div className="tag rack">{l.text}</div>
         </Tag>
       ))}
-      {aisleTags.map((t) => (
-        <Tag key={t.text} position={[t.x, levels * LEVEL_H + 1.6, RACK_Z0 - 0.8]} zIndexRange={[6, 0]} k={46} min={0.3} max={1.1}>
-          <div className="aisle-chip">{t.text}</div>
-        </Tag>
-      ))}
     </>
   )
 }
+
+/** Memorizado: solo depende del layout, que no cambia con los eventos de posicion de NPCs (cada 250 ms). */
+export const Environment = memo(EnvironmentView)

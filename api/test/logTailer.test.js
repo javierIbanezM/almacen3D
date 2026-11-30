@@ -9,41 +9,53 @@ function tmpFile() {
   return path.join(os.tmpdir(), `logtailer-test-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
 }
 
-test('createLogTailer: solo devuelve las lineas nuevas desde la ultima lectura', () => {
+test('createLogTailer: solo devuelve las lineas nuevas desde la ultima lectura', async () => {
   const file = tmpFile();
   fs.writeFileSync(file, 'linea 1\nlinea 2\n');
   const tailer = createLogTailer(file);
-  assert.deepEqual(tailer.readNewLines(), ['linea 1', 'linea 2']);
-  assert.deepEqual(tailer.readNewLines(), []); // nada nuevo
+  assert.deepEqual(await tailer.readNewLines(), ['linea 1', 'linea 2']);
+  assert.deepEqual(await tailer.readNewLines(), []); // nada nuevo
 
   fs.appendFileSync(file, 'linea 3\n');
-  assert.deepEqual(tailer.readNewLines(), ['linea 3']);
+  assert.deepEqual(await tailer.readNewLines(), ['linea 3']);
   fs.rmSync(file);
 });
 
-test('createLogTailer: una linea sin el salto final se guarda y se completa en la siguiente lectura', () => {
+test('createLogTailer: una linea sin el salto final se guarda y se completa en la siguiente lectura', async () => {
   const file = tmpFile();
   fs.writeFileSync(file, 'completa\nincompl');
   const tailer = createLogTailer(file);
-  assert.deepEqual(tailer.readNewLines(), ['completa']); // "incompl" se queda pendiente, sin salto de linea
+  assert.deepEqual(await tailer.readNewLines(), ['completa']); // "incompl" se queda pendiente, sin salto de linea
 
   fs.appendFileSync(file, 'eta\nsiguiente\n');
-  assert.deepEqual(tailer.readNewLines(), ['incompleta', 'siguiente']);
+  assert.deepEqual(await tailer.readNewLines(), ['incompleta', 'siguiente']);
   fs.rmSync(file);
 });
 
-test('createLogTailer: si el fichero es mas pequeno que lo ya leido (rotacion), se relee desde el principio', () => {
+test('createLogTailer: si el fichero es mas pequeno que lo ya leido (rotacion), se relee desde el principio', async () => {
   const file = tmpFile();
   fs.writeFileSync(file, 'original larga con mucho texto\n');
   const tailer = createLogTailer(file);
-  tailer.readNewLines();
+  await tailer.readNewLines();
 
   fs.writeFileSync(file, 'rotado\n'); // fichero nuevo, mas corto
-  assert.deepEqual(tailer.readNewLines(), ['rotado']);
+  assert.deepEqual(await tailer.readNewLines(), ['rotado']);
   fs.rmSync(file);
 });
 
-test('createLogTailer: un fichero que todavia no existe no lanza, solo devuelve vacio', () => {
+test('createLogTailer con fromEnd: lo que ya habia al empezar se salta; solo cuenta lo que se escribe despues', async () => {
+  const file = tmpFile();
+  fs.writeFileSync(file, 'de esta mañana\nde hace un rato\n');
+  const tailer = createLogTailer(file, { fromEnd: true });
+  assert.deepEqual(await tailer.readNewLines(), []);
+  fs.appendFileSync(file, 'nueva\n');
+  assert.deepEqual(await tailer.readNewLines(), ['nueva']);
+  fs.writeFileSync(file, 'tras rotar\n'); // al rotar, el fichero nuevo si se lee entero
+  assert.deepEqual(await tailer.readNewLines(), ['tras rotar']);
+  fs.rmSync(file);
+});
+
+test('createLogTailer: un fichero que todavia no existe no lanza, solo devuelve vacio', async () => {
   const tailer = createLogTailer(path.join(os.tmpdir(), 'no-existe-de-verdad.log'));
-  assert.deepEqual(tailer.readNewLines(), []);
+  assert.deepEqual(await tailer.readNewLines(), []);
 });

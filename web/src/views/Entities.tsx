@@ -1,9 +1,9 @@
-import { useMemo, useRef } from 'react'
+import { memo, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { Tag } from './Tag'
 import * as THREE from 'three'
 import { RACK_Z0, SIDE_OFF, aisleX, bayZ } from '../models/geometry'
-import type { Dock, Layout, PalletItem, Pillar, Playa } from '../models/types'
+import type { Dock, Layout, PalletItem, Pillar, Playa, Truck } from '../models/types'
 import { PalletLoad } from './Vehicles'
 
 const YELLOW = '#eab308'
@@ -12,9 +12,25 @@ const WALL_H = 3.2
 export const BUF_SLOTS = 6
 export const BUF_PITCH = 1.3
 
+/**
+ * Que operacion hay ahora en cada muelle ("M5:descarga|M9:carga"), solo con camiones ya atracados. Va como texto
+ * para que la pared de muelles no se redibuje cada 250 ms por moverse un camion que no cambia nada de esto.
+ */
+export function dockOpsKey(trucks: Truck[]): string {
+  return trucks
+    .filter((t) => t.state === 'docked')
+    .map((t) => `${t.dock}:${t.kind}`)
+    .sort()
+    .join('|')
+}
+
 /** Pared de muelles con una puerta abierta por muelle. */
-export function Front({ layout, pallets }: { layout: Layout; pallets: PalletItem[] }) {
+function FrontView({ layout, pallets, dockOps }: { layout: Layout; pallets: PalletItem[]; dockOps: string }) {
   const { docks, playas, pillars } = layout
+  const dockedKind = useMemo(
+    () => new Map(dockOps ? dockOps.split('|').map((s) => s.split(':') as [string, Truck['kind']]) : []),
+    [dockOps],
+  )
   if (docks.length === 0) return null
   const x0 = layout.building?.x0 ?? Math.min(...docks.map((d) => d.x)) - 5
   const x1 = layout.building?.x1 ?? Math.max(...docks.map((d) => d.x)) + 5
@@ -35,7 +51,7 @@ export function Front({ layout, pallets }: { layout: Layout; pallets: PalletItem
         <meshStandardMaterial color="#1e293b" />
       </mesh>
       {docks.map((d) => (
-        <DockDoor key={d.id} dock={d} />
+        <DockDoor key={d.id} dock={d} operation={dockedKind.get(d.id) ?? null} />
       ))}
       {playas.map((p) => (
         <PlayaFloor key={p.id} playa={p} received={byPlaya.get(p.id)} />
@@ -68,8 +84,11 @@ function DockPillar({ pillar }: { pillar: Pillar }) {
   )
 }
 
-function DockDoor({ dock }: { dock: Dock }) {
-  const color = dock.kind === 'descarga' ? '#a855f7' : '#2563eb'
+const DOCK_TAG_COLOR = { descarga: '#9333ea', carga: '#16a34a', libre: '#2563eb' } as const
+
+/** Cartel del muelle: solo su numero; morado si hay un camion descargando, verde si cargando, azul si esta libre. */
+function DockDoor({ dock, operation }: { dock: Dock; operation: Truck['kind'] | null }) {
+  const color = DOCK_TAG_COLOR[operation ?? 'libre']
   return (
     <group position={[dock.x, 0, dock.z - 0.05]}>
       <mesh position={[0, 1.4, 0]}>
@@ -82,7 +101,7 @@ function DockDoor({ dock }: { dock: Dock }) {
       </mesh>
       <Tag position={[0, 3.8, 0]}>
         <div className="tag dock" style={{ background: color, borderColor: color, color: '#fff' }}>
-          {dock.id} · {dock.kind === 'descarga' ? 'Descarga' : 'Carga'}
+          {dock.num}
         </div>
       </Tag>
     </group>
@@ -136,7 +155,7 @@ function PlayaFloor({ playa, received }: { playa: Playa; received?: PalletItem[]
  * Zonas delimitadas a la entrada de cada pasillo: salida derecha (rojo, 6 palets), entrada izquierda (verde, 6 palets)
  * y el carril de la trilateral (naranja) dentro del pasillo.
  */
-export function AisleZones({ layout }: { layout: Layout }) {
+function AisleZonesView({ layout }: { layout: Layout }) {
   const { aisles, bays, buffers } = layout
   const lastZ = bayZ(bays - 1) + 0.45
   const len = BUF_SLOTS * BUF_PITCH + 0.1
@@ -210,7 +229,7 @@ function PalletModel({ pallet, onSelect }: { pallet: PalletItem; onSelect?: (p: 
   )
 }
 
-export function Pallets({ pallets, onSelect }: { pallets: PalletItem[]; onSelect?: (p: PalletItem) => void }) {
+function PalletsView({ pallets, onSelect }: { pallets: PalletItem[]; onSelect?: (p: PalletItem) => void }) {
   return (
     <>
       {pallets.map((p) => (
@@ -220,3 +239,9 @@ export function Pallets({ pallets, onSelect }: { pallets: PalletItem[]; onSelect
   )
 }
 
+
+// Memorizados: el evento rapido (cada 250 ms) solo cambia NPCs y camiones; esto solo se redibuja cuando cambian
+// sus propios datos (layout, palets del ultimo sondeo, que operacion hay en cada muelle).
+export const Front = memo(FrontView)
+export const AisleZones = memo(AisleZonesView)
+export const Pallets = memo(PalletsView)
