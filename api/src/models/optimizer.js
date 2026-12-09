@@ -12,11 +12,14 @@ const OCCUPIED = new Set(['occupied', 'reserved', 'alert']);
  */
 export function buildProposal(positions) {
   const pallets = positions.filter((p) => OCCUPIED.has(p.status) && p.sku);
-  const perSku = new Map();
-  for (const p of pallets) perSku.set(p.sku, (perSku.get(p.sku) ?? 0) + 1);
+  // La rotacion es de la REFERENCIA: se reparte entre sus palets (con 10 palets, a cada uno se va 1/10 de las veces).
+  // En datos reales `sku` es el HU de cada palet y la referencia va en `ref`; en la simulacion, `sku` ya es el producto.
+  const refOf = (p) => p.ref ?? p.sku;
+  const perRef = new Map();
+  for (const p of pallets) perRef.set(refOf(p), (perRef.get(refOf(p)) ?? 0) + 1);
 
   const items = pallets
-    .map((p) => ({ pos: p, freq: p.rot / perSku.get(p.sku) }))
+    .map((p) => ({ pos: p, freq: p.rot / perRef.get(refOf(p)) }))
     .sort((a, b) => b.freq - a.freq || a.pos.id.localeCompare(b.pos.id));
   const targets = positions.filter((p) => p.status !== 'blocked').sort((a, b) => travelCost(a) - travelCost(b) || a.id.localeCompare(b.id));
 
@@ -68,7 +71,7 @@ export function buildProposal(positions) {
         note: `libera ${stageStats.C.gold} posiciones de oro`,
       },
     ],
-    topMoves: moves.slice(0, 8),
+    topMoves: moves.slice(0, 50),
     proposed,
   };
 }

@@ -10,10 +10,13 @@ export interface WarehouseData {
   kpis: Kpis
 }
 
-export function useWarehouse(): { data: WarehouseData | null; connected: boolean; error: string | null } {
+export function useWarehouse(): { data: WarehouseData | null; connected: boolean; error: string | null; stale: boolean; lastUpdateAt: number } {
   const [data, setData] = useState<WarehouseData | null>(null)
   const [connected, setConnected] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // `stale`: el API esta vivo pero NO consigue datos nuevos de la base de datos (los NPC se mueven, pero el stock no esta al dia).
+  const [stale, setStale] = useState(false)
+  const [lastUpdateAt, setLastUpdateAt] = useState(() => Date.now())
   const indexRef = useRef<Map<string, number>>(new Map())
   const lastMsg = useRef(0)
   const ema = useRef(0.25)
@@ -37,6 +40,7 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
         source.onerror = () => setConnected(false)
         source.addEventListener('update', (ev) => {
           const upd: UpdateEvent = JSON.parse((ev as MessageEvent).data)
+          setLastUpdateAt(Date.now())
           setData((prev) => {
             if (!prev) return prev
             let positions = prev.positions
@@ -47,7 +51,8 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
                 if (i !== undefined) positions[i] = c
               }
             }
-            return { ...prev, positions, entities: upd.entities, kpis: upd.kpis }
+            // Sin `pallets` en el evento = no han cambiado desde el anterior: se conservan los que ya habia.
+            return { ...prev, positions, entities: { ...prev.entities, ...upd.entities }, kpis: upd.kpis }
           })
         })
 
@@ -55,6 +60,7 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
         // movimiento se vea fluido aunque "update" (SQL Server) no pueda llegar mas de 1 vez por segundo.
         source.addEventListener('entities', (ev) => {
           const tick: EntitiesTickEvent = JSON.parse((ev as MessageEvent).data)
+          setStale(tick.stale === true)
           const now = performance.now() / 1000
           if (lastMsg.current) {
             // Un hueco largo (API reiniciado, VPN cortada) no es el ritmo normal: sin este tope inflaba la media y los
@@ -84,5 +90,5 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
     }
   }, [])
 
-  return { data, connected, error }
+  return { data, connected, error, stale, lastUpdateAt }
 }

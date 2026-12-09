@@ -126,3 +126,16 @@ test('Dos terminales a la vez no se mezclan', () => {
   assert.ok(actions.includes('dropRack 602A0980101 hu=HU-A @9'));
   assert.deepEqual(consumed, ['20', '10']);
 });
+
+test('Picking de parte de un palet (JMay): el origen llega como BAUL (contenedor), el baul nuevo EXP y las etiquetas largas se ignoran', () => {
+  const o = { usuario: 'JMay', id: '540242' };
+  const { actions, consumed } = drive([
+    L('p_wm_trilateralPicking', 'BAUL', '241753355161068560933021', o),
+    L('p_wm_trilateralPicking', 'BAUL', '568967300040015', o),
+    L('p_wm_trilateralPicking', 'BAUL', 'EXP0054813', o),
+    L('p_wm_trilateralPicking', 'MOVIMIENTO', '', o),
+    L('p_wm_trilateralPicking', 'CABECERA', 'cab2b1', o),
+  ]);
+  assert.deepEqual(actions.map((a) => a.split(' ')[0]), ['goBay', 'pickRack', 'goMouth', 'dropCab']);
+  assert.deepEqual(consumed, ['540242']);
+});

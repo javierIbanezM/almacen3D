@@ -149,9 +149,11 @@ function Heat({ positions, maxRot, onPick }: LeftPanelProps) {
     for (const p of positions) {
       if (!p.sku || !p.abc) continue
       classes[p.abc]++
-      const e = bySku.get(p.sku)
+      // La rotacion es de la referencia: en datos reales `sku` es el HU de cada palet y la referencia va en `desc`.
+      const key = p.desc ?? p.sku
+      const e = bySku.get(key)
       if (e) e.pallets++
-      else bySku.set(p.sku, { sku: p.sku, desc: p.desc, rot: p.rot, pallets: 1, first: p.id })
+      else bySku.set(key, { sku: key, desc: p.desc, rot: p.rot, pallets: 1, first: p.id })
     }
     return { classes, top: [...bySku.values()].sort((a, b) => b.rot - a.rot).slice(0, 8) }
   }, [positions])
@@ -161,7 +163,7 @@ function Heat({ positions, maxRot, onPick }: LeftPanelProps) {
   return (
     <>
       <section>
-        <h3>Rotación por ubicación <em className="tagline">mov/mes</em></h3>
+        <h3>Calor por referencia <em className="tagline">HU bajados a cabecera · 30 días</em></h3>
         <div className="legend-bar" style={{ background: `linear-gradient(90deg, ${stops.join(',')})` }} />
         <div className="legend-labels"><span>Baja</span><span>Alta ({nf.format(Math.round(maxRot))})</span></div>
       </section>
@@ -176,12 +178,12 @@ function Heat({ positions, maxRot, onPick }: LeftPanelProps) {
         ))}
       </section>
       <section>
-        <h3>SKUs de mayor rotación</h3>
+        <h3>Referencias más calientes</h3>
         <ul className="feed">
           {top.map((t) => (
             <li key={t.sku}>
               <button className="link" onClick={() => onPick(t.first)}>{t.desc ?? t.sku}</button>
-              <span>{nf.format(Math.round(t.rot))} mov/mes · {t.pallets} pallets</span>
+              <span>{nf.format(Math.round(t.rot))} HU bajados · {t.pallets} palets en estantería</span>
             </li>
           ))}
         </ul>
@@ -199,7 +201,7 @@ function ProposalView({ proposal, onMode, onPick }: LeftPanelProps) {
     <>
       <div className="hero">
         <b>−{nf1.format(summary.savingPct)}%</b>
-        <span>menos recorrido de grúas con la misma mercadería</span>
+        <span>menos recorrido de trilaterales con la misma mercancía</span>
       </div>
 
       <section>
@@ -210,7 +212,7 @@ function ProposalView({ proposal, onMode, onPick }: LeftPanelProps) {
         <div className="bar big"><div style={{ width: `${ratio}%`, background: 'linear-gradient(90deg,#16a34a,#22c55e)' }} /></div>
       </section>
 
-      <button className="wide" onClick={() => onMode('occupancy')}>↺ Volver a la bodega actual</button>
+      <button className="wide" onClick={() => onMode('occupancy')}>↺ Volver al almacen actual</button>
 
       <section>
         <h3>Plan por etapas <em className="tagline">{nf.format(summary.moves)} movimientos</em></h3>

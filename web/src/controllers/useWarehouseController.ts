@@ -17,7 +17,7 @@ export type CameraCommand =
  * interaccion (modo, filtros, seleccion, camara) que las vistas solo muestran.
  */
 export function useWarehouseController() {
-  const { data, connected, error } = useWarehouse()
+  const { data, connected, error, stale, lastUpdateAt } = useWarehouse()
   const [mode, setMode] = useState<ViewMode>('occupancy')
   const [lightEmpty, setLightEmpty] = useState(false)
   const [showCranes, setShowCranes] = useState(true)
@@ -120,6 +120,8 @@ export function useWarehouseController() {
     data,
     connected,
     error,
+    stale,
+    lastUpdateAt,
     mode,
     setMode,
     lightEmpty,

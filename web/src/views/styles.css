@@ -158,3 +158,5 @@ i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: 
 .legend li { display: flex; align-items: center; gap: 6px; }
 .legend em { margin-left: auto; font-style: normal; color: var(--text); }
 
+
+.stale-banner { position: absolute; top: 64px; left: 50%; transform: translateX(-50%); z-index: 50; background: #b91c1c; color: #fff; font-weight: 700; font-size: 14px; padding: 8px 18px; border-radius: 10px; border: 2px solid #fecaca; box-shadow: 0 4px 18px rgba(0,0,0,.55); pointer-events: none; }

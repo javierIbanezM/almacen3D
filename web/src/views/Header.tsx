@@ -5,6 +5,9 @@ interface HeaderProps {
   subtitle: string
   mode: ViewMode
   connected: boolean
+  /** El API responde pero sin datos nuevos de la base de datos. */
+  stale: boolean
+  lastUpdateAt: number
   lightEmpty: boolean
   showCranes: boolean
   onMode: (m: ViewMode) => void
@@ -62,8 +65,9 @@ export function Header(p: HeaderProps) {
         <Switch label="Grúas" on={p.showCranes} onChange={p.onCranes} />
       </div>
       <div className="glass live">
-        <i className={p.connected ? 'dot on' : 'dot'} />
-        {p.connected ? 'En vivo' : 'Reconectando'} · {now.toLocaleTimeString('es-CL', { hour12: false })}
+        <i className={p.connected && !p.stale ? 'dot on' : 'dot off'} />
+        {p.connected && !p.stale ? 'En vivo' : p.connected ? 'Datos sin actualizar' : 'Sin conexión'} ·{' '}
+        {(p.connected && !p.stale ? now : new Date(p.lastUpdateAt)).toLocaleTimeString('es-CL', { hour12: false })}
       </div>
     </header>
   )

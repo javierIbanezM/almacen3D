@@ -1,6 +1,6 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
-import { Html, MapControls } from '@react-three/drei'
+import { Html, MapControls, Stats } from '@react-three/drei'
 import * as THREE from 'three'
 import { BAY_W, LEVEL_H, MODULE, RACK_Z0, SIDE_OFF, SLOT_SIZE, aisleX, bayZ, slotPosition } from '../models/geometry'
 import { positionColor } from '../models/colors'
@@ -27,6 +27,8 @@ interface SceneProps {
   onSelect: (id: string | null) => void
   onHover: (p: Pos | null) => void
   onSelectPallet?: (p: PalletItem) => void
+  /** Que hace el clic izquierdo al arrastrar: desplazar el mapa o girarlo (el derecho hace lo contrario). */
+  dragMode?: 'pan' | 'rotate'
 }
 
 const tmp = new THREE.Object3D()
@@ -314,8 +316,27 @@ function CameraRig({ cmd }: { cmd: CameraCommand | null }) {
   return null
 }
 
+/**
+ * Contador de FPS (panel de stats.js arriba a la izquierda) para medir si el navegador va justo: se activa y
+ * desactiva con la tecla F (fuera de un campo de texto) o abriendo la pagina con "?fps".
+ */
+function useFpsToggle(): boolean {
+  const [on, setOn] = useState(() => new URLSearchParams(window.location.search).has('fps'))
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.key === 'f' || e.key === 'F') setOn((v) => !v)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+  return on
+}
+
 export function Scene(props: SceneProps) {
-  const { layout, positions, entities, filter, colorCtx, lightEmpty, showCranes, selected, hovered, camera, onSelect, onHover, onSelectPallet } = props
+  const showFps = useFpsToggle()
+  const { layout, positions, entities, filter, colorCtx, lightEmpty, showCranes, selected, hovered, camera, onSelect, onHover, onSelectPallet, dragMode = 'pan' } = props
   const { cx, cz, size } = worldBounds(layout)
   const initial = useMemo(() => viewPreset('3d', layout), [layout])
   const center = useMemo<[number, number, number]>(() => [cx, 1, cz], [cx, cz])
@@ -360,7 +381,20 @@ export function Scene(props: SceneProps) {
 
       {/* MapControls: botón izquierdo arrastra para desplazarse por el mapa (en vez de orbitar), botón derecho
           orbita, rueda del ratón para zoom -- para poder llegar con precision a un punto exacto del almacen. */}
-      <MapControls makeDefault target={center} maxPolarAngle={Math.PI / 2.02} minDistance={2} maxDistance={size * 3} />
+      <MapControls
+        makeDefault
+        target={center}
+        maxPolarAngle={Math.PI / 2.02}
+        minDistance={2}
+        maxDistance={size * 3}
+        mouseButtons={
+          dragMode === 'rotate'
+            ? { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN }
+            : { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE }
+        }
+        touches={{ ONE: dragMode === 'rotate' ? THREE.TOUCH.ROTATE : THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE }}
+      />
+      {showFps && <Stats />}
       <CameraRig cmd={camera} />
     </Canvas>
   )

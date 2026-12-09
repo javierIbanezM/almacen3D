@@ -87,7 +87,9 @@ export function createTrilateralDriver({ resolveRack, resolveCab, act, staleMs =
     }
 
     // picking / reponer: rack -> cabecera
-    if (s.estado === 'UBICACION_ORIGEN' && s.valor) {
+    // Picking de parte de un palet: el origen llega como BAUL (el contenedor/HU del palet; el baul nuevo "EXP..." y las
+    // etiquetas largas no resuelven a ningun hueco de estanteria y se ignoran).
+    if ((s.estado === 'UBICACION_ORIGEN' || s.estado === 'BAUL') && s.valor) {
       if (c.phase === 'carrying' || c.phase === 'toCab') return false; // ya cogio: un escaneo de mas no cambia nada
       const loc = resolveRack(s.valor);
       if (!loc) return false;

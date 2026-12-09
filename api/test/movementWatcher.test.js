@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createTraedorTracker, logLineTimestamp, matchMovimientoLine, parseRecepcionStep, parseTraedorStep, parseTrilateralStep } from '../src/watcher/movementWatcher.js';
+import { createOtroTracker, createTraedorTracker, logLineTimestamp, matchMovimientoLine, parseOtroStep, parseRecepcionStep, parseTraedorStep, parseTrilateralStep } from '../src/watcher/movementWatcher.js';
 
 const L = (proc, estado, valor, { usuario = 'MBelloch', terminal = 'T1', id = '1', almacen = 'SAGUNTO' } = {}) =>
   `30-nov-2026 10:40:45 INFO:   [] exec ${proc} @estado='${estado}',@valor='${valor}',@almacen='${almacen}',@usuario='${usuario}',@valor2='1608302',@terminal='${terminal}',@identificador='${id}'`;
@@ -131,10 +131,61 @@ test('parseRecepcionStep: inicio del albaran y cada palet confirmado (con su HU)
   assert.deepEqual(parseRecepcionStep(palet, 'SAGUNTO'), { kind: 'palet', albaran: '18981', hu: '569044800010002', usuario: 'VSebastianM' });
 });
 
-test('parseRecepcionStep: los pasos intermedios (escanear HU, listar albaranes) y otros almacenes no cuentan', () => {
+test('parseRecepcionStep: los pasos intermedios (listar albaranes) y otros almacenes no cuentan', () => {
   const hu = "30-nov-2026 12:17:18 INFO:   [] exec p_wm_recepcionSoloHU @estado='HU',@valor='569044800010002',@almacen='SAGUNTO',@usuario='VSebastianM',@identificador='18981'";
   const lista = "30-nov-2026 12:07:17 INFO:   [] exec p_wm_recepcionListado @estado='SELECT_ALBARANES',@valor='',@almacen='SAGUNTO',@usuario='VSebastianM',@identificador=''";
-  assert.equal(parseRecepcionStep(hu, 'SAGUNTO'), null);
+  assert.equal(parseRecepcionStep(hu, 'SAGUNTO').kind, 'hu'); // se devuelve aparte, solo para recordar el HU
   assert.equal(parseRecepcionStep(lista, 'SAGUNTO'), null);
   assert.equal(parseRecepcionStep(hu.replace("@estado='HU'", "@estado='MOVIMIENTO'").replace('SAGUNTO', 'ALMUSSAFES'), 'SAGUNTO'), null);
+});
+
+const O = (proc, estado, valor, { usuario = 'CBustamante', terminal = 'TC', id = '', valor2 = '1609182' } = {}) =>
+  `30-nov-2026 12:35:19 INFO:   [] exec ${proc} @estado='${estado}',@valor='${valor}',@almacen='SAGUNTO',@usuario='${usuario}',@valor2='${valor2}',@terminal='${terminal}',@identificador='${id}'`;
+function trackOtro(lines) {
+  const out = [];
+  const step = createOtroTracker({ onMove: (m) => out.push(m) });
+  for (const l of lines) {
+    const s = parseOtroStep(l, 'SAGUNTO');
+    if (s) step(s);
+  }
+  return out;
+}
+
+test('preparar pedido real: el pedido del listado + contenedor + destino, aunque el MOVIMIENTO venga sin identificador', () => {
+  const moves = trackOtro([
+    O('p_wm_expPrepararConsolidarListado', 'INICIAR_PEDIDOT', '', { id: '55547', valor2: 'ROC' }),
+    O('p_wm_expTraerConsolidar', 'CONTENEDOR', '090228612', { id: '55547' }),
+    O('p_wm_expTraerConsolidar', 'CONSOLIDAR_TODO_CONTENEDOR', ''),
+    O('p_wm_expTraerConsolidar', 'CONTENEDOR_DESTINO', '090228612'),
+    O('p_wm_expTraerConsolidar', 'UBICACION_DESTINO', 'MC 4'),
+    O('p_wm_expTraerConsolidar', 'MOVIMIENTO', ''),
+  ]);
+  assert.deepEqual(moves, [{ tipo: 'consolidar', usuario: 'CBustamante', contenedor: '090228612', destino: 'MC 4', pedido: '55547', propietario: 'ROC', identificador: null }]);
+});
+
+test('reubicacion real: el ultimo HU escaneado y el destino del MOVIMIENTO', () => {
+  const o = { usuario: 'MBelloch', terminal: 'TM' };
+  const moves = trackOtro([
+    O('p_wm_reubicacion', 'HU', '00184351301000328704', o),
+    O('p_wm_reubicacion', 'SELECT_UBICACIONES', '', o),
+    O('p_wm_reubicacion', 'UBICACION', '602P0570601', o),
+    O('p_wm_reubicacion', 'MOVIMIENTO', '602P0570601', o),
+  ]);
+  assert.deepEqual(moves, [{ tipo: 'reubicacion', usuario: 'MBelloch', hu: '00184351301000328704', destino: '602P0570601', identificador: null }]);
+});
+
+test('reubicacion: un MOVIMIENTO sin HU escaneado antes no emite nada', () => {
+  assert.deepEqual(trackOtro([O('p_wm_reubicacion', 'MOVIMIENTO', '602P0570601')]), []);
+});
+
+test('las horas antes de las 10 vienen sin cero en el log ("9:06:03") y se leen igual que las demas', () => {
+  assert.equal(logLineTimestamp('09-dic-2026 9:06:03 INFO: x'), '09/12/2026 09:06:03');
+  assert.equal(logLineTimestamp('09-dic-2026 12:06:03 INFO: x'), '09/12/2026 12:06:03');
+});
+
+test('parseRecepcionStep: el paso HU se devuelve aparte (un HU nuevo trae la cantidad en el MOVIMIENTO)', () => {
+  const L = (estado, valor) => `09-dic-2026 11:42:30 INFO:   [] exec p_wm_recepcionSoloHU @estado='${estado}',@valor='${valor}',@almacen='SAGUNTO',@usuario='JCRedolarS',@valor2='1653423',@terminal='T',@identificador='19423'`;
+  assert.deepEqual(parseRecepcionStep(L('HU', '568781000020012'), 'SAGUNTO'), { kind: 'hu', albaran: '19423', hu: '568781000020012', usuario: 'JCRedolarS' });
+  assert.deepEqual(parseRecepcionStep(L('MOVIMIENTO', '12'), 'SAGUNTO'), { kind: 'palet', albaran: '19423', hu: '12', usuario: 'JCRedolarS' });
+  assert.equal(parseRecepcionStep(L('SELECT_ALBARAN', ''), 'SAGUNTO'), null);
 });

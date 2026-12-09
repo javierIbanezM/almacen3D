@@ -164,7 +164,8 @@ export interface WarehouseState {
 
 export interface UpdateEvent {
   changed: Pos[]
-  entities: Entities
+  /** `pallets` solo viene si han cambiado desde el evento anterior. */
+  entities: Omit<Entities, 'pallets'> & Partial<Pick<Entities, 'pallets'>>
   kpis: Kpis
 }
 
@@ -172,6 +173,8 @@ export interface UpdateEvent {
 /** Evento rapido (cada 250 ms): solo lo que se mueve. Los palets llegan con el evento `update`. */
 export interface EntitiesTickEvent {
   entities: Pick<Entities, 'workers' | 'trucks'>
+  /** El API no consigue datos nuevos de la base de datos desde hace un rato. */
+  stale?: boolean
 }
 
 export const STATUS_LABEL: Record<Status, string> = {

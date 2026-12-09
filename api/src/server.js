@@ -23,14 +23,23 @@ const source =
       : createDemoSource(layoutEnv);
 
 const model = createWarehouseModel(source, POLL_MS / 1000);
-try {
-  await model.init();
-} catch (err) {
-  console.error(`\nNo se pudo iniciar la fuente "${source.mode}": ${err.message}`);
-  if (source.mode === 'sql') {
-    console.error('Revisa en api/.env: DB_SERVER, DB_NAME, DB_USER, DB_PASSWORD, y que ese usuario tenga permiso de SELECT sobre dbo.stockSGADet.');
+
+// Si la fuente no arranca (VPN cortada, contraseña de la base de datos caducada...) NO se cierra el proceso: se
+// reintenta cada RETRY_MS y arranca sola en cuanto vuelva a poder conectar. Antes se cerraba y no habia quien lo
+// relanzara, y el navegador se quedaba enseñando el ultimo estado como si fuera en vivo.
+const RETRY_MS = Number(env.START_RETRY_MS ?? 15000);
+for (let attempt = 1; ; attempt++) {
+  try {
+    await model.init();
+    break;
+  } catch (err) {
+    console.error(`\nNo se pudo iniciar la fuente "${source.mode}" (intento ${attempt}): ${err.message}`);
+    if (source.mode === 'sql') {
+      console.error('Revisa en api/.env: DB_SERVER, DB_NAME, DB_USER, DB_PASSWORD (una cuenta caducada tambien da este error), la VPN, y que ese usuario tenga permiso de SELECT sobre dbo.stockSGADet.');
+    }
+    console.error(`Se reintenta en ${Math.round(RETRY_MS / 1000)} s.`);
+    await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
   }
-  process.exit(1);
 }
 
 const stream = createStreamController(model, POLL_MS);

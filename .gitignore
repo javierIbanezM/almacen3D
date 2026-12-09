@@ -3,3 +3,5 @@ dist
 .env
 *.log
 api/data/events.json
+.dev-pids.json
+api/data/bajadas.json

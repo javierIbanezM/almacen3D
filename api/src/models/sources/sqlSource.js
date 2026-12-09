@@ -1,4 +1,4 @@
-import { distanceToDock, rackNumber, zoneFor } from '../domain.js';
+import { classifyAbc, distanceToDock, rackNumber, zoneFor } from '../domain.js';
 import { createTaskEngine, mkWorker } from '../taskEngine.js';
 import {
   BUF_SLOTS,
@@ -24,6 +24,10 @@ import { createMovementWatcher } from '../../watcher/movementWatcher.js';
 import { createPlanificadorWatcher } from '../../watcher/planificadorWatcher.js';
 import { createTrilateralDriver } from '../trilateralDriver.js';
 import { createPlayaBoard } from '../playaBoard.js';
+import { createBajadaDetector, scanBajadas } from '../bajadas.js';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const WORK = 1.6; // segundos de coger o dejar un palet
 
@@ -59,7 +63,7 @@ const WORK = 1.6; // segundos de coger o dejar un palet
 // Solo las ubicaciones que modela el visor (estanteria 602, cabeceras CAB2, playas S2xx/E2xx y sus mini-playas):
 // la tabla entera son ~50.000 filas y de ellas solo ~16.000 son de aqui (medido el 30-nov-2026: 1,9 s -> 0,4 s).
 const STOCK_WHERE = `WHERE ubicacion LIKE '602%' OR ubicacion LIKE 'CAB2%' OR ubicacion LIKE 'S2%' OR ubicacion LIKE 'E2%'`;
-const SELECT_STOCK = `SELECT referencia, propietario, hu, ubicacion, cantidad, lote FROM dbo.stockSGADet ${STOCK_WHERE}`;
+const SELECT_STOCK = `SELECT referencia, propietario, hu, ubicacion, cantidad, lote, albaran FROM dbo.stockSGADet ${STOCK_WHERE}`;
 // "Huella" del stock en una sola fila (~0,1 s): si no cambia, no hace falta descargar la tabla.
 const STOCK_CHECKSUM = `SELECT COUNT(*) AS n, CHECKSUM_AGG(BINARY_CHECKSUM(hu, ubicacion, cantidad, lote, referencia, propietario)) AS h FROM dbo.stockSGADet ${STOCK_WHERE}`;
 const FULL_READ_MS = 30_000;
@@ -185,6 +189,115 @@ export function createSqlSource(env) {
   }
   let occupiedIds = new Set();
   let entities = { workers: [], trucks: [], pallets: [] };
+  let palletsFirma = null;
+
+  // --- calor por referencia: HU de esa referencia BAJADOS de estanteria a cabecera en los ultimos ROTACION_DIAS ---
+  // Las bajadas salen del log de LUX (ver bajadas.js): el historico se lee una vez (va por la red, cientos de MB) y se
+  // guarda en BAJADAS_CACHE; luego solo se anaden las lineas nuevas y las bajadas en vivo que caza el watcher. La
+  // referencia de cada bajada sale del stock (por el HU escaneado o por el hueco). Alimenta el mapa de calor, la
+  // clase ABC y la propuesta de orden (ver optimizer.js).
+  const ROTACION_DIAS = Number(env.ROTACION_DIAS ?? 30);
+  const DIA_MS = 24 * 60 * 60_000;
+  const BAJADAS_CACHE = fileURLToPath(new URL('../../../data/bajadas.json', import.meta.url));
+  let bajadas = []; // [{ origen: '602...' | HU, ts }]
+  let bajadasDirty = false;
+  let lastRotationAt = 0;
+  let huReferencia = new Map(); // hu -> referencia, del ultimo stock leido
+  let rotByRef = new Map(); // referencia -> HU bajados en el periodo
+  let abcByRef = new Map();
+  const rotationChanged = new Set(); // posiciones cuya rotacion cambio sin cambiar el stock: van en el siguiente update
+  const rotationOf = (ref) => ({ ref: ref ?? null, rot: (ref && rotByRef.get(ref)) || 0, abc: ref ? (abcByRef.get(ref) ?? 'C') : null });
+
+  // HU/contenedor -> referencia de TODA la tabla de stock (no solo de las zonas del visor: un contenedor WH.../TAS... o
+  // un HU bajado puede estar ahora en la 603, en expedicion...), acumulado y guardado: ninguna tabla del SGA recuerda
+  // de que referencia era un HU cuando desaparece del stock, asi que lo recuerda el visor (ver loadHuReferencias).
+  const huRefConocidas = new Map();
+
+  async function loadHuReferencias() {
+    const r = await pool.request().query(`SELECT hu, referencia FROM dbo.stockSGADet WHERE hu IS NOT NULL AND referencia IS NOT NULL`);
+    for (const row of r.recordset) huRefConocidas.set(String(row.hu), String(row.referencia));
+  }
+
+  /** Referencia de una bajada: por el HU o contenedor (con o sin el prefijo GS1 "00") o por lo que hay ahora en ese hueco. */
+  function referenciaDe(origen) {
+    if (/^602[A-Z]/.test(origen)) return byId.get(origen)?.desc ?? null;
+    const sin00 = /^00\d{18}$/.test(origen) ? origen.slice(2) : null;
+    return huReferencia.get(origen) ?? huRefConocidas.get(origen) ?? (sin00 && (huReferencia.get(sin00) ?? huRefConocidas.get(sin00))) ?? null;
+  }
+
+  function computeRotation() {
+    const desde = Date.now() - ROTACION_DIAS * DIA_MS;
+    bajadas = bajadas.filter((b) => b.ts >= desde);
+    const counts = new Map();
+    let sinReferencia = 0;
+    for (const b of bajadas) {
+      const ref = b.ref ?? referenciaDe(b.origen);
+      if (ref) counts.set(ref, (counts.get(ref) ?? 0) + 1);
+      else sinReferencia++;
+    }
+    rotByRef = counts;
+    abcByRef = classifyAbc(rotByRef);
+    for (const p of positions) {
+      if (p.status === 'free') continue;
+      const next = rotationOf(p.desc);
+      if (p.rot === next.rot && p.abc === next.abc) continue;
+      Object.assign(p, next);
+      rotationChanged.add(p);
+    }
+    bajadasDirty = false;
+    lastRotationAt = Date.now();
+    return { referencias: counts.size, bajadas: bajadas.length, sinReferencia };
+  }
+
+  /** Carga el historico de bajadas (cache + lineas nuevas del log) y calcula el calor. No bloquea el arranque. */
+  async function loadBajadasHistory(hasta) {
+    let cache = { lastTs: 0, events: [] };
+    try {
+      cache = JSON.parse(await fsp.readFile(BAJADAS_CACHE, 'utf8'));
+    } catch {
+      // primera vez: se lee todo el periodo
+    }
+    for (const [hu, ref] of Object.entries(cache.huRef ?? {})) huRefConocidas.set(hu, ref);
+    await loadHuReferencias();
+    const desde = Math.max(cache.lastTs ?? 0, Date.now() - ROTACION_DIAS * DIA_MS);
+    const t0 = Date.now();
+    const nuevas = env.LUX_MOBILE_LOG_PATH ? await scanBajadas(env.LUX_MOBILE_LOG_PATH, String(env.LUX_WAREHOUSE ?? ''), desde, hasta) : [];
+    bajadas = [...(cache.events ?? []), ...nuevas, ...bajadas.filter((b) => b.ts >= hasta)];
+    const r = computeRotation();
+    await fsp.mkdir(path.dirname(BAJADAS_CACHE), { recursive: true });
+    await fsp.writeFile(BAJADAS_CACHE, JSON.stringify({ lastTs: hasta, events: bajadas.filter((b) => b.ts < hasta), huRef: Object.fromEntries(huRefConocidas) }));
+    console.log(`[calor] ${r.bajadas} HU bajados en ${ROTACION_DIAS} dias (${nuevas.length} leidos ahora del log en ${Math.round((Date.now() - t0) / 1000)} s) -> ${r.referencias} referencias; ${r.sinReferencia} sin referencia en el stock`);
+  }
+
+  // En vivo el HU aun esta en el stock: su referencia se guarda YA en la bajada, porque cuando el palet se consuma o
+  // se expida desaparecera de stockSGADet y ninguna tabla del SGA recuerda de que referencia era un HU.
+  const bajadaDetector = createBajadaDetector((b) => {
+    const evt = { ...b, ref: referenciaDe(b.origen) };
+    bajadas.push(evt);
+    bajadasDirty = true;
+    // HU/contenedor que aun no conocemos (p.ej. creado hace menos de una hora): se pregunta al stock ahora, que
+    // todavia existe; despues puede desaparecer y ya no habria forma de saberlo.
+    if (!evt.ref && !/^602[A-Z]/.test(b.origen) && pool) {
+      const hu = /^00\d{18}$/.test(b.origen) ? b.origen.slice(2) : b.origen;
+      pool
+        .request()
+        .input('hu', hu)
+        .query(`SELECT TOP 1 referencia FROM dbo.stockSGADet WHERE hu = @hu`)
+        .then((r) => {
+          const ref = r.recordset[0]?.referencia;
+          if (!ref) return;
+          evt.ref = String(ref);
+          huRefConocidas.set(hu, evt.ref);
+          bajadasDirty = true;
+        })
+        .catch(() => {});
+    }
+  });
+
+  async function saveBajadas() {
+    await fsp.mkdir(path.dirname(BAJADAS_CACHE), { recursive: true });
+    await fsp.writeFile(BAJADAS_CACHE, JSON.stringify({ lastTs: Date.now(), events: bajadas, huRef: Object.fromEntries(huRefConocidas) }));
+  }
   let ops = {};
 
   // Ultimas filas leidas de stockSGADet y su "huella" (ver STOCK_CHECKSUM): si la huella no cambia, no se vuelve
@@ -195,6 +308,7 @@ export function createSqlSource(env) {
   // Donde esta cada HU segun el stock, y de donde vino si acaba de cambiar de sitio: el "Traer" del log de LUX
   // solo da el palet escaneado, no su ubicacion (ver handleTraedorMove).
   let huUbicacion = new Map();
+  let huAlbaran = new Map(); // HU -> albaran real (el que ve el operario/SGA; LUX en el log solo da un id interno)
   const huMovedFrom = new Map(); // hu -> { from, at }
   // Ocupacion hueco a hueco de cada playa (por que lado se llena y se vacia: ver playaBoard), y palets que un NPC
   // ya ha sacado de una playa pero stockSGADet aun tiene ahi (el WMS confirma con retraso): no se vuelven a pintar.
@@ -217,12 +331,16 @@ export function createSqlSource(env) {
     const cabRows = [];
     const playaRows = [];
     const newHuUbicacion = new Map();
+    const newHuReferencia = new Map();
+    const newHuAlbaran = new Map();
 
     for (const row of rows) {
       if (row.hu != null) {
         const hu = String(row.hu);
         const ubic = String(row.ubicacion ?? '').trim().toUpperCase();
         newHuUbicacion.set(hu, ubic);
+        if (row.referencia != null) newHuReferencia.set(hu, String(row.referencia));
+        if (row.albaran != null && String(row.albaran).trim()) newHuAlbaran.set(hu, String(row.albaran).trim());
         const before = huUbicacion.get(hu);
         if (before && before !== ubic) huMovedFrom.set(hu, { from: before, at: Date.now() });
       }
@@ -249,13 +367,17 @@ export function createSqlSource(env) {
     }
 
     huUbicacion = newHuUbicacion;
+    huReferencia = newHuReferencia;
+    huAlbaran = newHuAlbaran;
     for (const [hu, m] of huMovedFrom) if (Date.now() - m.at > 5 * 60_000) huMovedFrom.delete(hu);
 
-    const changed = [];
+    // Posiciones a las que les cambio el calor/clase ABC (ver computeRotation) aunque el stock no.
+    const changed = [...rotationChanged];
+    rotationChanged.clear();
     for (const id of occupiedIds) {
       if (!newOcc.has(id)) {
         const p = byId.get(id);
-        Object.assign(p, { status: 'free', sku: null, desc: null, client: null, qty: 0, lot: null });
+        Object.assign(p, { status: 'free', sku: null, desc: null, client: null, qty: 0, lot: null, ref: null, rot: 0, abc: null });
         changed.push(p);
       }
     }
@@ -263,7 +385,7 @@ export function createSqlSource(env) {
       const p = byId.get(id);
       if (!p) continue;
       if (p.status === 'occupied' && p.sku === data.sku && p.desc === data.desc && p.qty === data.qty && p.lot === data.lot && p.client === data.client) continue;
-      Object.assign(p, { status: 'occupied' }, data);
+      Object.assign(p, { status: 'occupied' }, data, rotationOf(data.desc));
       changed.push(p);
     }
     occupiedIds = new Set(newOcc.keys());
@@ -327,7 +449,11 @@ export function createSqlSource(env) {
     for (const [hu, at] of takenFromPlaya) if (!huUbicacion.has(hu) || now - at > 30 * 60_000) takenFromPlaya.delete(hu);
 
     const countBy = (kind) => pallets.filter((p) => p.kind === kind).length;
-    entities = { workers: [], trucks: [], pallets };
+    // Si los palets son los mismos que en el sondeo anterior se reutiliza la MISMA lista: asi el stream sabe que no
+    // tiene que volver a mandarlos (ver streamController) y el navegador no los redibuja.
+    const firma = pallets.map((p) => `${p.id}:${p.sku}:${p.kind}`).join('|');
+    entities = { workers: [], trucks: [], pallets: firma === palletsFirma ? entities.pallets : pallets };
+    palletsFirma = firma;
     ops = {
       trucksDocked: 0,
       trucksWaiting: 0,
@@ -503,10 +629,7 @@ export function createSqlSource(env) {
     if (origen && origen === destino) origen = huMovedFrom.get(hu)?.from ?? '';
     // Una transpaleta no saca palets de la estanteria: si el stock aun lo tiene en un hueco de rack, es que la
     // trilateral acaba de bajarlo a la cabecera de salida de esa calle (segunda letra de la pareja de caras).
-    if (/^602[A-Z]/.test(origen)) {
-      const idx = origen.charCodeAt(3) - 65;
-      origen = `CAB2${String.fromCharCode(65 + idx - (idx % 2) + 1)}1`;
-    }
+    if (/^602[A-Z]/.test(origen)) origen = exitCabeceraOf(origen);
     handleResolvedMove({ identificador: mov.identificador, usuario: mov.usuario, hu, origen, destino, qty: mov.qty, referencia: null, propietario: null, codigo: null });
     return true;
   }
@@ -521,16 +644,42 @@ export function createSqlSource(env) {
         // sin mas trabajo pendiente para el usuario que tenia este hueco: se libera para otro usuario real (salvo si
         // esta a pie recepcionando: su transpaleta sigue aparcada esperandole).
         if (!w.onFoot) for (const [usuario, s] of transpaletaSlotByUsuario) if (s === slot) transpaletaSlotByUsuario.delete(usuario);
-        return null;
+        return leaveIfIdle(w, slot);
       }
       const legs = job.recepcion ? recepcionLegs(w, job, slot, queue) : job.remount ? remountLegs(w, job) : transpaletaLegsFor(w, job);
-      if (legs) w.hasWorked = true;
+      if (legs) Object.assign(w, { hasWorked: true, idleSince: null });
       return legs;
     };
   }
 
+  // Un NPC que lleva IDLE_LEAVE_MS sin hacer nada: la trilateral vuelve a su cabecera, y la transpaleta (o el operario
+  // de muelle) se va por el lateral, por la puerta externa, a otra zona y deja de verse hasta su siguiente tarea.
+  const IDLE_LEAVE_MS = 5 * 60_000;
+  function idleMs(w) {
+    if (!w.idleSince) w.idleSince = Date.now();
+    return Date.now() - w.idleSince;
+  }
+  function leaveIfIdle(w, slot = null) {
+    if (!w.hasWorked || w.leaving || idleMs(w) < IDLE_LEAVE_MS) return null;
+    w.leaving = true;
+    const who = w.liveUser ? ` [${w.liveUser}]` : '';
+    const gone = () => {
+      if (slot !== null) {
+        for (const [usuario, s] of transpaletaSlotByUsuario) if (s === slot) transpaletaSlotByUsuario.delete(usuario);
+        slotOnFoot[slot] = false;
+      }
+      if (w.liveUser) recepcionByUser.delete(w.liveUser);
+      Object.assign(w, { hasWorked: false, leaving: false, idleSince: null, liveUser: null, idleAction: null, carrying: false });
+    };
+    const leave = { label: `Se va a otra zona${who}`, points: [{ nav: true, ...front.externalDoor }], onEnd: gone };
+    // A pie (recepcionando): primero vuelve a por su transpaleta aparcada.
+    if (w.onFoot && w.parked) return [{ label: `Volviendo a la transpaleta${who}`, points: [{ nav: true, x: w.parked.x, z: w.parked.z }], onEnd: () => unparkTranspaleta(w) }, leave];
+    return [leave];
+  }
+
   // --- recepcion a pie: el operario aparca su transpaleta junto a la mini-playa 210B y va andando a la playa ---
   const recepcionByUser = new Map(); // usuario -> { albaran, playaId }
+  const lastRecepcionHu = new Map(); // usuario -> ultimo HU escaneado en la recepcion (paso HU)
   const parkingRef = front.pillarSlots.find((p) => p.id === '210B');
   /** Plaza de aparcamiento de la transpaleta de un hueco del pool: en fila junto a la 210B, hacia el muelle. */
   function parkingSpot(slot) {
@@ -572,7 +721,11 @@ export function createSqlSource(env) {
   function recepcionLegs(w, job, slot, queue) {
     const { albaran, hu, notBefore } = job.recepcion;
     const who = job.usuario ? ` [${job.usuario}]` : '';
-    const label = `Recepcionando albarán ${albaran}${who}`;
+    // LUX solo da un id interno de la recepcion (p.ej. 19423): el albaran real es el del stock del HU recien dado de alta.
+    const stRec = recepcionByUser.get(job.usuario);
+    const real = (hu && huAlbaran.get(hu)) || stRec?.albaranReal || null;
+    if (real && stRec && stRec.albaranReal !== real) stRec.albaranReal = real;
+    const label = `Recepcionando albarán ${real ?? albaran}${who}`;
     w.liveUser = job.usuario ?? null;
     w.idleAction = label;
     // Un palet recien dado de alta tarda un momento en aparecer en su playa en el stock: se espera a verlo ahi.
@@ -605,13 +758,24 @@ export function createSqlSource(env) {
     if (s.kind === 'inicio') {
       // El operario entra muchas veces al mismo albaran desde el listado: solo cuenta si cambia o si no estaba ya a pie.
       if (st?.albaran === s.albaran && slot !== undefined && slotOnFoot[slot]) return;
-      recepcionByUser.set(s.usuario, { albaran: s.albaran, playaId: st?.albaran === s.albaran ? st.playaId : null });
+      recepcionByUser.set(s.usuario, { albaran: s.albaran, playaId: st?.albaran === s.albaran ? st.playaId : null, albaranReal: st?.albaran === s.albaran ? st.albaranReal : null });
       console.log(`[lux] ${s.usuario} empieza a recepcionar el albaran ${s.albaran}`);
       enqueueRecepcion(s.usuario, { albaran: s.albaran, hu: null });
       return;
     }
+    if (s.kind === 'hu') {
+      // Escaneo del palet: se recuerda para el MOVIMIENTO (en un HU nuevo este trae la cantidad, no el HU).
+      if (s.hu) lastRecepcionHu.set(s.usuario, s.hu);
+      return;
+    }
     if (st?.albaran !== s.albaran) recepcionByUser.set(s.usuario, { albaran: s.albaran, playaId: null });
-    enqueueRecepcion(s.usuario, { albaran: s.albaran, hu: s.hu, notBefore: Date.now() + 2500 });
+    // En el MOVIMIENTO @valor es el HU, o la cantidad si el HU era nuevo: entonces vale el ultimo HU escaneado.
+    const huLike = (v) => /^(00)?\d{15,18}$/.test(v ?? '');
+    const raw = huLike(s.hu) ? s.hu : (lastRecepcionHu.get(s.usuario) ?? s.hu);
+    lastRecepcionHu.delete(s.usuario);
+    // Algunos lectores dan el HU con el prefijo GS1 "00" (20 digitos); en el stock va sin el.
+    const hu = raw && /^00\d{18}$/.test(raw) ? raw.slice(2) : raw;
+    enqueueRecepcion(s.usuario, { albaran: s.albaran, hu, notBefore: Date.now() + 2500 });
   }
 
   function transpaletaLegsFor(w, job) {
@@ -633,6 +797,18 @@ export function createSqlSource(env) {
    */
   function makeTrilateralTask(aisleIdx) {
     return function trilateralTask(w) {
+      const legs = trilateralJobLegs(aisleIdx, w);
+      if (legs) w.idleSince = null;
+      else if (idleMs(w) >= IDLE_LEAVE_MS && Math.abs(w.z - MOUTH) > 0.5) {
+        // 5 min sin tareas lejos de la boca: vuelve a la cabecera y espera alli.
+        w.idleSince = null;
+        return [{ label: 'Volviendo a la cabecera', fork: 0.35, points: [{ x: aisleX(aisleIdx), z: MOUTH, rev: MOUTH < w.z }], onEnd: () => { w.carrying = false; } }];
+      }
+      return legs;
+    };
+  }
+
+  function trilateralJobLegs(aisleIdx, w) {
       const queue = trilateralQueueByAisle.get(aisleIdx);
       const job = queue?.shift();
       if (!job) return null;
@@ -666,7 +842,6 @@ export function createSqlSource(env) {
         // Vuelve a la entrada del pasillo en vacio: sin esto se quedaba parada junto al hueco si no le llegaba otro trabajo.
         { label: 'Volviendo a la entrada del pasillo', fork: 0.35, points: [{ x, z: MOUTH, rev: MOUTH < bz }] },
       ];
-    };
   }
 
   /** Tramos de animacion de una accion de la trilateral generada paso a paso desde el log (trilateralDriver). */
@@ -711,6 +886,13 @@ export function createSqlSource(env) {
       const p = positions.find((x) => x.sku === valor);
       return p ? { aisle: p.aisle, side: p.side, bay: p.bay, level: p.level, ubic: p.ubic } : null;
     }
+    // El operario puede escanear el HU del palet en vez de la ubicacion (a veces con el prefijo GS1 "00"): se busca donde esta en el stock.
+    if (/^(00)?\d{18}$/.test(valor)) {
+      const hu = valor.length === 20 ? valor.slice(2) : valor;
+      const ubic = huUbicacion.get(hu);
+      if (!ubic) return null;
+      valor = ubic;
+    }
     const loc = classifyLiveLoc(valor);
     if (loc?.type !== 'rack' || loc.bay < 0 || loc.bay >= bays || loc.level < 0 || loc.level >= levels) return null;
     return { aisle: loc.aisle, side: loc.side, bay: loc.bay, level: loc.level, ubic: valor };
@@ -722,15 +904,93 @@ export function createSqlSource(env) {
       const loc = classifyLiveLoc(valor);
       return loc?.type === 'cab' ? { aisle: loc.aisle, side: loc.side } : null;
     },
-    act: (action) => {
-      if (action.type !== 'goMouth') {
-        const what = action.ubic ?? action.cab ?? action.hu ?? '';
-        console.log(`[lux] trilateral pasillo ${action.aisle + 1}${action.usuario ? ` [${action.usuario}]` : ''}: ${action.type} ${what}`.trimEnd());
-      }
-      claimTrilateralUser(action.usuario, action.aisle);
-      trilateralQueueByAisle.get(action.aisle)?.push({ action });
-    },
+    act: (action) => pushTrilateralAction(action),
   });
+
+  /** Encola una accion en la trilateral de su calle. `claim` = el operario pasa a estar en esa calle (ver claimTrilateralUser). */
+  function pushTrilateralAction(action, claim = true) {
+    if (action.type !== 'goMouth') {
+      const what = action.ubic ?? action.cab ?? action.hu ?? '';
+      console.log(`[lux] trilateral pasillo ${action.aisle + 1}${action.usuario ? ` [${action.usuario}]` : ''}: ${action.type} ${what}`.trimEnd());
+    }
+    if (claim) claimTrilateralUser(action.usuario, action.aisle);
+    trilateralQueueByAisle.get(action.aisle)?.push({ action });
+  }
+
+  /**
+   * Reubicacion de un palet entre dos huecos de estanteria (p_wm_reubicacion). En la misma calle lo hace su
+   * trilateral de un tiron; entre calles distintas (cada trilateral es fija de su calle), la de origen lo baja a su
+   * cabecera de salida y la de destino lo sube desde su cabecera de entrada.
+   */
+  function reubicarEnRack(usuario, o, d, hu) {
+    const base = { usuario, hu };
+    const go = (loc, label) => ({ type: 'goBay', aisle: loc.aisle, bay: loc.bay, level: loc.level, ubic: loc.ubic, label, ...base });
+    const pick = (loc) => ({ type: 'pickRack', aisle: loc.aisle, side: loc.side, bay: loc.bay, level: loc.level, ubic: loc.ubic, qty: 0, ...base });
+    const drop = (loc) => ({ type: 'dropRack', aisle: loc.aisle, side: loc.side, bay: loc.bay, level: loc.level, ubic: loc.ubic, ...base });
+    if (o.aisle === d.aisle) {
+      for (const a of [go(o, `Reubicando: a por ${o.ubic}`), pick(o), go(d, `Reubicando a ${d.ubic}`), drop(d)]) pushTrilateralAction(a);
+      pushTrilateralAction({ type: 'goMouth', aisle: d.aisle, label: 'Volviendo a la entrada del pasillo', ...base });
+      return;
+    }
+    for (const a of [go(o, `Reubicando: a por ${o.ubic}`), pick(o), { type: 'goMouth', aisle: o.aisle, label: 'Bajando a cabecera', ...base }, { type: 'dropCab', aisle: o.aisle, side: 'right', cab: 'cabecera', ...base }]) pushTrilateralAction(a);
+    for (const a of [{ type: 'pickCab', aisle: d.aisle, side: 'left', ...base }, go(d, `Reubicando a ${d.ubic}`), drop(d), { type: 'goMouth', aisle: d.aisle, label: 'Volviendo a la entrada del pasillo', ...base }]) pushTrilateralAction(a, false);
+  }
+
+  /** Cabecera de SALIDA (segunda letra de la pareja de caras) de la calle de una ubicacion de rack "602X...". */
+  function exitCabeceraOf(rackCode) {
+    const idx = rackCode.charCodeAt(3) - 65;
+    return `CAB2${String.fromCharCode(65 + idx - (idx % 2) + 1)}1`;
+  }
+
+  /** Ubicacion actual en el stock de un HU/contenedor escaneado (con o sin el prefijo GS1 "00" del SSCC). */
+  function stockUbicacionOf(code) {
+    let hu = String(code ?? '').trim();
+    if (!huUbicacion.has(hu) && /^00\d{18}$/.test(hu) && huUbicacion.has(hu.slice(2))) hu = hu.slice(2);
+    return { hu: huUbicacion.has(hu) ? hu : null, ubic: huUbicacion.get(hu) ?? '' };
+  }
+
+  /**
+   * Preparar pedido (consolidar) o reubicacion, reconstruidos del log (ver createOtroTracker). El origen sale del
+   * stock en memoria; si el stock ya lo refleja en su destino, se usa de donde venia.
+   */
+  function handleOtroMove(mov) {
+    const destino = String(mov.destino).toUpperCase();
+    const code = mov.tipo === 'consolidar' ? mov.contenedor : mov.hu;
+    const { hu, ubic } = stockUbicacionOf(code);
+    let origen = ubic;
+    if (origen && origen === destino) origen = (hu && huMovedFrom.get(hu)?.from) ?? '';
+    const id = mov.identificador ?? `${mov.tipo}-${code}`;
+
+    if (mov.tipo === 'consolidar') {
+      // Una transpaleta no saca de la estanteria: si sigue en un hueco de rack, la trilateral lo acaba de bajar.
+      if (/^602[A-Z]/.test(origen)) origen = exitCabeceraOf(origen);
+      const pedido = `pedido ${mov.pedido ?? ''}${mov.propietario ? ` (${mov.propietario})` : ''}`.replace(/\s+/g, ' ').trim();
+      handleResolvedMove({ identificador: id, usuario: mov.usuario, hu, origen, destino, qty: 0, referencia: pedido, propietario: mov.propietario, codigo: null });
+      return;
+    }
+
+    // reubicacion
+    const o = classifyLiveLoc(origen);
+    const d = classifyLiveLoc(destino);
+    const rackLoc = (loc, code2) => (loc?.type === 'rack' ? { ...loc, ubic: code2 } : null);
+    if (o?.type === 'rack' && d?.type === 'rack') {
+      console.log(`[lux] reubicacion [${mov.usuario}]: ${origen} -> ${destino} (${hu ?? code})`);
+      reubicarEnRack(mov.usuario, rackLoc(o, origen), rackLoc(d, destino), hu);
+      return;
+    }
+    if (d?.type === 'rack' && o?.type !== 'cab') {
+      // Viene de fuera de la estanteria (o no se sabe de donde): la trilateral lo sube desde su cabecera de entrada.
+      console.log(`[lux] reubicacion [${mov.usuario}]: ${origen || '?'} -> ${destino} (${hu ?? code})`);
+      const dl = rackLoc(d, destino);
+      const base = { usuario: mov.usuario, hu };
+      pushTrilateralAction({ type: 'pickCab', aisle: dl.aisle, side: 'left', ...base });
+      pushTrilateralAction({ type: 'goBay', aisle: dl.aisle, bay: dl.bay, level: dl.level, ubic: dl.ubic, label: `Reubicando a ${dl.ubic}`, ...base });
+      pushTrilateralAction({ type: 'dropRack', aisle: dl.aisle, side: dl.side, bay: dl.bay, level: dl.level, ubic: dl.ubic, ...base });
+      pushTrilateralAction({ type: 'goMouth', aisle: dl.aisle, label: 'Volviendo a la entrada del pasillo', ...base });
+      return;
+    }
+    handleResolvedMove({ identificador: id, usuario: mov.usuario, hu, origen, destino, qty: 0, referencia: hu ?? code, propietario: null, codigo: null });
+  }
 
   /**
    * Un operario solo puede estar en una trilateral a la vez. Si empieza algo en otra calle mientras la de la
@@ -995,7 +1255,8 @@ export function createSqlSource(env) {
     return function loaderTask(w) {
       const queue = loaderQueueByMuelle.get(muelle);
       const job = queue?.shift();
-      if (!job) return null;
+      if (!job) return leaveIfIdle(w);
+      w.idleSince = null;
       const truck = realTrucks.get(job.idplanigrid);
       const dock = dockByMuelle.get(muelle);
       if (!truck || truck.state !== 'docked') {
@@ -1073,9 +1334,14 @@ export function createSqlSource(env) {
   const movementWatcher = hasLuxConfig
     ? createMovementWatcher(env, {
         onResolved: handleResolvedMove,
-        onTrilateralStep: trilateralDriver,
+        // Cada paso de trilateral anima su NPC (driver) y, si acaba en una bajada a cabecera, suma calor a su referencia.
+        onTrilateralStep: (s) => {
+          bajadaDetector(s, Date.now());
+          return trilateralDriver(s);
+        },
         onTraedorMove: handleTraedorMove,
         onRecepcion: handleRecepcion,
+        onOtroMove: handleOtroMove,
         onLog: (msg) => console.warn(`[lux] ${msg}`),
       })
     : null;
@@ -1109,10 +1375,32 @@ export function createSqlSource(env) {
     layout,
     nav,
     async init() {
-      pool = await (await import('mssql')).default.connect(config);
-      await refresh();
+      const mssql = (await import('mssql')).default;
+      // Si falla al conectar o en la primera lectura, se cierra la conexion global para que el arranque se pueda
+      // reintentar (ver server.js) sin 'Global connection already exists'.
+      try {
+        pool = await mssql.connect(config);
+        await refresh();
+      } catch (err) {
+        pool = undefined;
+        await mssql.close().catch(() => {});
+        throw err;
+      }
+      // Calor (HU bajados por referencia): el historico del log hasta ahora, en segundo plano (puede tardar si es la
+      // primera vez: lee el mes entero por la red); desde ahora, las bajadas las va dando el watcher en vivo.
+      const desdeAhora = Date.now();
+      loadBajadasHistory(desdeAhora).catch((err) => console.warn(`[calor] no se pudo leer el historico: ${err.message}`));
+      setInterval(async () => {
+        const hourly = Date.now() - lastRotationAt >= 60 * 60_000;
+        if (!bajadasDirty && !hourly) return;
+        // Cada hora se amplia el diccionario HU/contenedor -> referencia con el stock actual (antes de que se consuman).
+        if (hourly) await loadHuReferencias().catch((err) => console.warn(`[calor] no se pudo leer el stock: ${err.message}`));
+        computeRotation();
+        saveBajadas().catch((err) => console.warn(`[calor] no se pudo guardar: ${err.message}`));
+      }, 60_000);
       movementWatcher?.start();
-      await planificadorWatcher?.start();
+      // El Planificador no es imprescindible para ver el stock: si falla, el resto sigue y se avisa.
+      await planificadorWatcher?.start().catch((err) => console.warn(`[plan] no se pudo conectar con el Planificador: ${err.message}`));
       animTimer = setInterval(() => {
         // Para no atravesarse solo cuentan los NPC que se ven (los ocultos siguen en su sitio, pero no "estan").
         const visible = liveWorkers.filter(isVisibleWorker);

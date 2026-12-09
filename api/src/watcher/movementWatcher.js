@@ -14,11 +14,18 @@ const MONTHS = { ene: 1, feb: 2, mar: 3, abr: 4, may: 5, jun: 6, jul: 7, ago: 8,
  * se puede leer la fecha.
  */
 export function logLineTimestamp(line) {
-  const m = /^(\d{2})-([a-z]{3})-(\d{4}) (\d{2}:\d{2}:\d{2})/i.exec(line);
+  // LUX escribe la hora sin cero a la izquierda antes de las 10 ("09-dic-2026 9:06:03").
+  const m = /^(\d{2})-([a-z]{3})-(\d{4}) (\d{1,2}:\d{2}:\d{2})/i.exec(line);
   const mon = m && MONTHS[m[2].toLowerCase()];
   if (!mon) return null;
-  return `${m[1]}/${String(mon).padStart(2, '0')}/${m[3]} ${m[4]}`;
+  return `${m[1]}/${String(mon).padStart(2, '0')}/${m[3]} ${normHora(m[4])}`;
 }
+
+/** "9:06:03" -> "09:06:03": para comparar fechas del log con las de p_visorMovimiento sin depender del cero inicial. */
+export const normHora = (h) => String(h).replace(/^(\d):/, '0$1:');
+
+/** Normaliza la hora de un "DD/MM/YYYY H:mm:ss" cualquiera. */
+export const normFecha = (f) => String(f).replace(/ (\d):/, ' 0$1:');
 
 /**
  * Procedimientos cuyo MOVIMIENTO es un REGISTRO en el WMS, no un transporte: el palet no se mueve fisicamente.
@@ -86,15 +93,86 @@ export function parseRecepcionStep(line, warehouse) {
   const estado = m[2].toUpperCase();
   const start = proc === 'p_wm_recepcionlistado' && estado === 'INICIAR_ALBARAN';
   const pallet = (proc === 'p_wm_recepcionsolohu' || proc === 'p_wm_recepcion') && estado === 'MOVIMIENTO';
-  if (!start && !pallet) return null;
+  // Paso HU (el operario escanea el palet): en un HU NUEVO el MOVIMIENTO ya no trae el HU sino la cantidad, asi que se recuerda aqui.
+  const scan = (proc === 'p_wm_recepcionsolohu' || proc === 'p_wm_recepcion') && estado === 'HU';
+  if (!start && !pallet && !scan) return null;
   if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
   const albaran = extractParam(line, 'identificador') || null;
   if (!albaran) return null;
   return {
-    kind: start ? 'inicio' : 'palet',
+    kind: start ? 'inicio' : scan ? 'hu' : 'palet',
     albaran,
-    hu: pallet ? (extractParam(line, 'valor') ?? '').trim() || null : null,
+    hu: pallet || scan ? (extractParam(line, 'valor') ?? '').trim() || null : null,
     usuario: extractParam(line, 'usuario') ?? null,
+  };
+}
+
+const OTRO_PROC = { p_wm_expprepararconsolidarlistado: 'pedido', p_wm_exptraerconsolidar: 'consolidar', p_wm_reubicacion: 'reubicacion' };
+
+/** Un paso de preparar pedido (consolidar) o de reubicacion del almacen vigilado, o null. */
+export function parseOtroStep(line, warehouse) {
+  const m = /exec (p_wm_\w+) @estado='([A-Z_]+)'/i.exec(line);
+  const proc = m && OTRO_PROC[m[1].toLowerCase()];
+  if (!proc) return null;
+  if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
+  return {
+    proc,
+    estado: m[2].toUpperCase(),
+    valor: (extractParam(line, 'valor') ?? '').trim().toUpperCase(),
+    valor2: (extractParam(line, 'valor2') ?? '').trim(),
+    usuario: extractParam(line, 'usuario') ?? null,
+    terminal: extractParam(line, 'terminal') ?? null,
+    identificador: extractParam(line, 'identificador') || null,
+  };
+}
+
+/**
+ * Reconstruye del log los movimientos de preparar pedido (p_wm_expTraerConsolidar) y de reubicacion
+ * (p_wm_reubicacion). Su MOVIMIENTO viene casi siempre SIN identificador, asi que p_visorMovimiento ni siquiera
+ * se llegaba a consultar: hasta ahora no se animaba ninguno. Secuencias reales (produccion, 30-nov-2026):
+ *
+ *  - Pedido: p_wm_expPrepararConsolidarListado INICIAR_PEDIDOT (@identificador = numero de pedido, @valor2 =
+ *    propietario) -> por cada contenedor: CONTENEDOR (lo que coge) -> CANTIDAD... -> UBICACION_DESTINO (casi
+ *    siempre "MC n" / "BUF MC n", la zona de consolidacion) -> MOVIMIENTO.
+ *  - Reubicacion: HU (vale el ultimo) -> UBICACION (destino; casi siempre una ubicacion 602) -> MOVIMIENTO (con el
+ *    destino en @valor).
+ *
+ * Emite { tipo: 'consolidar', usuario, contenedor, destino, pedido, propietario } o
+ * { tipo: 'reubicacion', usuario, hu, destino }; el ORIGEN lo pone quien lo recibe con su stock en memoria.
+ */
+export function createOtroTracker({ onMove, staleMs = 15 * 60_000 }) {
+  const byTerminal = new Map();
+  return function step(s, now = Date.now()) {
+    for (const [k, t] of byTerminal) if (now - t.at > staleMs && !t.pedido) byTerminal.delete(k);
+    const key = s.terminal ?? s.usuario ?? '?';
+    const t = byTerminal.get(key) ?? { at: now };
+    byTerminal.set(key, t);
+    t.at = now;
+    if (s.proc === 'pedido') {
+      if (s.estado === 'INICIAR_PEDIDOT' && s.identificador) Object.assign(t, { pedido: s.identificador, propietario: s.valor2 || null });
+      return;
+    }
+    if (s.proc === 'consolidar') {
+      if (s.estado === 'CONTENEDOR' && s.valor) t.contenedor = s.valor;
+      else if (s.estado === 'UBICACION_DESTINO' && s.valor) t.destino = s.valor;
+      else if (s.estado === 'MOVIMIENTO') {
+        if (t.contenedor && t.destino) {
+          onMove({ tipo: 'consolidar', usuario: s.usuario, contenedor: t.contenedor, destino: t.destino, pedido: t.pedido ?? null, propietario: t.propietario ?? null, identificador: s.identificador });
+        }
+        t.contenedor = null;
+        t.destino = null;
+      }
+      return;
+    }
+    // reubicacion
+    if (s.estado === 'HU' && s.valor) t.hu = s.valor;
+    else if (s.estado === 'UBICACION' && s.valor) t.destino = s.valor;
+    else if (s.estado === 'MOVIMIENTO') {
+      const destino = s.valor || t.destino;
+      if (t.hu && destino) onMove({ tipo: 'reubicacion', usuario: s.usuario, hu: t.hu, destino, identificador: s.identificador });
+      t.hu = null;
+      t.destino = null;
+    }
   };
 }
 
@@ -165,7 +243,7 @@ export function createTraedorTracker({ onMove, staleMs = 15 * 60_000 }) {
  * Si no aparece asi, se busca por usuario + fecha exactos (funciona para "Traer" de cabecera a playa,
  * p_wm_traedorTraer, cuyo identificador de fila siempre viene vacio).
  */
-export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTraedorMove, onRecepcion, onLog } = {}) {
+export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTraedorMove, onRecepcion, onOtroMove, onLog } = {}) {
   const warehouse = String(env.LUX_WAREHOUSE ?? '').toUpperCase();
   const pollMs = Number(env.WATCHER_POLL_MS ?? 1000);
   const debounceMs = Number(env.WATCHER_DEBOUNCE_MS ?? 2000);
@@ -197,6 +275,7 @@ export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTra
 
   // "Traer": si quien lo recibe puede animarlo (devuelve true), su MOVIMIENTO ya no va a p_visorMovimiento.
   const traedorStep = createTraedorTracker({ onMove: (mov) => onTraedorMove?.(mov) === true });
+  const otroStep = createOtroTracker({ onMove: (mov) => onOtroMove?.(mov) });
 
   let checking = false;
   async function checkLog() {
@@ -217,6 +296,12 @@ export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTra
       if (tStep && !resolvedIds.has(tStep.identificador) && traedorStep(tStep)) markResolved(tStep.identificador);
       const rStep = !step && !tStep && parseRecepcionStep(line, warehouse);
       if (rStep) onRecepcion?.(rStep);
+      const oStep = !step && !tStep && !rStep && parseOtroStep(line, warehouse);
+      if (oStep) {
+        otroStep(oStep);
+        // Si alguna vez trae identificador, que no se anime otra vez por p_visorMovimiento.
+        if (oStep.estado === 'MOVIMIENTO' && oStep.identificador) markResolved(oStep.identificador);
+      }
       const match = matchMovimientoLine(line, warehouse);
       if (!match || resolvedIds.has(match.identificador) || pending.has(match.identificador)) continue;
       pending.set(match.identificador, { firstSeen: Date.now(), usuario: match.usuario, fecha: match.fecha });
@@ -243,7 +328,7 @@ export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTra
         const id = String(r.identificador ?? '').trim();
         if (id) byIdentificador.set(id, r);
         const usuarioM = String(r.usuarioM ?? '').trim();
-        const fecha = String(r.fecha ?? '').trim();
+        const fecha = normFecha(String(r.fecha ?? '').trim());
         if (usuarioM && fecha) byUserFecha.set(`${usuarioM}@${fecha}`, r);
       }
       const now = Date.now();

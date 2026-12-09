@@ -133,27 +133,42 @@ export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
   }
 
   /**
-   * Para un camion que YA estaba atracado al arrancar el visor (ver fetchArrivedNow): cuantos bultos lleva
-   * procesados de verdad hasta ahora y en que playa, leyendo TODO el historial de `logs` de ese idplanigrid
-   * (no solo lo nuevo desde que arrancamos) -- sin esto, un camion que lleva horas cargando/descargando
-   * aparece de golpe "recien llegado" (0 bultos) al reiniciar el visor, muy por detras de la realidad.
+   * Para los camiones que YA estaban atracados al arrancar el visor (ver fetchArrivedNow): cuantos bultos lleva
+   * cada uno procesados de verdad hasta ahora y en que playa, leyendo TODO su historial de `logs` (no solo lo nuevo
+   * desde que arrancamos) -- sin esto, un camion que lleva horas cargando/descargando aparece de golpe "recien
+   * llegado" (0 bultos) al reiniciar el visor, muy por detras de la realidad.
+   *
+   * Una sola consulta para todos los camiones (antes eran dos por camion, en paralelo), comparando `referencia`
+   * como texto: con TRY_CAST sobre la columna SQL Server no puede usar un indice y recorria `logs` entera (todos
+   * los almacenes, todo el historico) por cada camion. Devuelve idplanigrid -> { playa, bultos }.
    */
-  async function fetchBultoProgress(idplanigrid, inOut) {
-    const tabla = inOut === 'OUT' ? 'expediciones' : 'preavisos';
-    const [playaRes, logsRes] = await Promise.all([
-      pool.request().input('id', sql.Int, idplanigrid).query(`SELECT TOP 1 playa FROM dbo.${tabla} WHERE idplanigrid=@id`),
-      pool
-        .request()
-        .input('id', sql.Int, idplanigrid)
-        .query(`SELECT descripcion FROM dbo.logs WHERE tiporeferencia='idplanigrid' AND TRY_CAST(referencia AS INT)=@id ORDER BY id`),
-    ]);
-    let bultos = 0;
-    for (const row of logsRes.recordset) {
+  async function fetchBultoProgress(trucks) {
+    const out = new Map();
+    if (!trucks.length) return out;
+    const req = pool.request();
+    trucks.forEach((t, i) => req.input(`r${i}`, sql.VarChar, String(t.idplanigrid)).input(`i${i}`, sql.Int, t.idplanigrid));
+    const refs = trucks.map((_, i) => `@r${i}`).join(',');
+    const ids = trucks.map((_, i) => `@i${i}`).join(',');
+    const res = await req.query(
+      `SELECT referencia, descripcion FROM dbo.logs WHERE tiporeferencia='idplanigrid' AND referencia IN (${refs}) ORDER BY id;
+       SELECT idplanigrid, MIN(playa) AS playa FROM dbo.expediciones WHERE idplanigrid IN (${ids}) GROUP BY idplanigrid;
+       SELECT idplanigrid, MIN(playa) AS playa FROM dbo.preavisos WHERE idplanigrid IN (${ids}) GROUP BY idplanigrid;`,
+    );
+    const [logs, exp, pre] = res.recordsets;
+    const bultos = new Map();
+    for (const row of logs) {
       const c = classifyLogLine(row.descripcion);
-      if (c?.kind === 'add') bultos++;
-      else if (c?.kind === 'remove') bultos--;
+      const id = Number(row.referencia);
+      if (c?.kind === 'add') bultos.set(id, (bultos.get(id) ?? 0) + 1);
+      else if (c?.kind === 'remove') bultos.set(id, (bultos.get(id) ?? 0) - 1);
     }
-    return { playa: playaRes.recordset[0]?.playa ?? null, bultos: Math.max(0, bultos) };
+    const playaOut = new Map(exp.map((r) => [r.idplanigrid, r.playa]));
+    const playaIn = new Map(pre.map((r) => [r.idplanigrid, r.playa]));
+    for (const t of trucks) {
+      const playa = (t.inOut === 'OUT' ? playaOut : playaIn).get(t.idplanigrid) ?? null;
+      out.set(t.idplanigrid, { playa, bultos: Math.max(0, bultos.get(t.idplanigrid) ?? 0) });
+    }
+    return out;
   }
 
   async function handleRow(row) {
@@ -233,19 +248,13 @@ export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
     }));
     // Solo hace falta el progreso de bultos para los que YA tienen muelle: sin muelle todavia no hay nada
     // que cargar/descargar en el visor.
-    await Promise.all(
-      arrived
-        .filter((t) => t.muelle !== null)
-        .map(async (t) => {
-          try {
-            const { playa, bultos } = await fetchBultoProgress(t.idplanigrid, t.inOut);
-            t.playa = playa;
-            t.bultos = bultos;
-          } catch (err) {
-            onLog?.(`fallo leyendo progreso de bultos del idplanigrid ${t.idplanigrid}: ${err.message}`);
-          }
-        }),
-    );
+    const docked = arrived.filter((t) => t.muelle !== null);
+    try {
+      const progreso = await fetchBultoProgress(docked);
+      for (const t of docked) Object.assign(t, progreso.get(t.idplanigrid) ?? {});
+    } catch (err) {
+      onLog?.(`fallo leyendo progreso de bultos de los camiones atracados: ${err.message}`);
+    }
     return arrived;
   }
 

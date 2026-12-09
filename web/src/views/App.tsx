@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { Scene } from './Scene'
 import { Header } from './Header'
 import { LeftPanel } from './LeftPanel'
@@ -7,6 +8,7 @@ import { useWarehouseController } from '../controllers/useWarehouseController'
 
 export default function App() {
   const c = useWarehouseController()
+  const [dragMode, setDragMode] = useState<'pan' | 'rotate'>('pan')
   const { data } = c
 
   if (c.error) {
@@ -42,6 +44,7 @@ export default function App() {
           onSelect={c.setSelectedId}
           onHover={c.setHovered}
           onSelectPallet={c.onSelectPallet}
+          dragMode={dragMode}
         />
       </div>
 
@@ -49,12 +52,21 @@ export default function App() {
         subtitle={subtitle}
         mode={c.mode}
         connected={c.connected}
+        stale={c.stale}
+        lastUpdateAt={c.lastUpdateAt}
         lightEmpty={c.lightEmpty}
         showCranes={c.showCranes}
         onMode={c.setMode}
         onLightEmpty={c.setLightEmpty}
         onCranes={c.setShowCranes}
       />
+
+      {(!c.connected || c.stale) && (
+        <div className="stale-banner" role="alert">
+          {c.connected ? 'Sin datos nuevos de la base de datos' : 'Sin conexión con el API'} · lo que ves NO está en tiempo real · último dato a las{' '}
+          {new Date(c.lastUpdateAt).toLocaleTimeString('es-CL', { hour12: false })}
+        </div>
+      )}
 
       <LeftPanel
         mode={c.mode}
@@ -87,7 +99,7 @@ export default function App() {
       )}
       {c.selectedPallet && <PalletPanel pallet={c.selectedPallet} onClose={() => c.setSelectedPalletId(null)} />}
 
-      <CameraBar view={c.view} onView={c.setView} onZoom={c.zoom} />
+      <CameraBar view={c.view} onView={c.setView} onZoom={c.zoom} dragMode={dragMode} onDragMode={setDragMode} />
     </div>
   )
 }
