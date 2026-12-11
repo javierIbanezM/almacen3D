@@ -202,14 +202,19 @@ function AisleZonesView({ layout }: { layout: Layout }) {
 // En playa, para distinguirlos mejor: expedición (salida, S2xx) en rojo, preaviso (entrada, E2xx) en verde.
 const PLAYA_PALLET_COLOR: Partial<Record<PalletItem['kind'], string>> = { des: '#ef4444', rec: '#22c55e' }
 
+/** Altura de cada piso al apilar palets en una playa llena. */
+const PALLET_LEVEL_H = 1.0
+
 /** Un palet en playa o en una zona de pasillo. Si cambia de hueco (la cola avanza) se desliza hasta el nuevo. */
 function PalletModel({ pallet, onSelect }: { pallet: PalletItem; onSelect?: (p: PalletItem) => void }) {
   const g = useRef<THREE.Group>(null)
-  const start = useRef<[number, number, number]>([pallet.x, 0, pallet.z]).current
+  const y = (pallet.level ?? 0) * PALLET_LEVEL_H
+  const start = useRef<[number, number, number]>([pallet.x, y, pallet.z]).current
   useFrame((_, dt) => {
     if (!g.current) return
     const k = 1 - Math.exp(-dt * 5)
     g.current.position.x += (pallet.x - g.current.position.x) * k
+    g.current.position.y += (y - g.current.position.y) * k
     g.current.position.z += (pallet.z - g.current.position.z) * k
   })
   return (

@@ -11,8 +11,21 @@
  * carga/descarga ha dejado pero stockSGADet aun no refleja. Estados: 'incoming' (reservado: el NPC va de camino y
  * aun no se ve), 'placed' (se ve) y 'outgoing' (un NPC va a por el: se sigue viendo hasta que lo coge).
  */
-export function createPlayaBoard(capOf) {
+/** Alturas maximas en que se apilan los palets que no caben en el suelo de una playa (solo se dibujan; ningun NPC los toca). */
+export const MAX_PLAYA_LEVELS = 8;
+
+export function createPlayaBoard(capOf, maxLevels = MAX_PLAYA_LEVELS) {
   const boards = new Map(); // playaId -> Array<{token, kind, state, at} | null>
+  // Pisos 2..maxLevels de cada playa: uppers.get(id)[l-1][slot] = {token, kind} encima del palet del piso l (los del suelo estan en `boards`).
+  const uppers = new Map();
+  function upper(playaId, cap) {
+    let u = uppers.get(playaId);
+    if (!u) {
+      u = Array.from({ length: Math.max(0, maxLevels - 1) }, () => new Array(cap).fill(null));
+      uppers.set(playaId, u);
+    }
+    return u;
+  }
   let ghostSeq = 0;
 
   function board(playaId) {
@@ -85,7 +98,10 @@ export function createPlayaBoard(capOf) {
      */
     sync(playaId, rows, now = Date.now(), staleMs = 5 * 60_000, npcGraceMs = 2 * 60_000) {
       const b = board(playaId);
+      const up = upper(playaId, b.length);
       const real = new Map(rows.map((r) => [r.hu, r.kind]));
+      // Pisos de arriba: se quitan los que ya no estan en el stock y los que se quedaron sin palet debajo bajan.
+      for (const layer of up) for (let i = 0; i < layer.length; i++) if (layer[i] && !real.has(layer[i].token)) layer[i] = null;
       for (let i = 0; i < b.length; i++) {
         const s = b[i];
         if (!s) continue;
@@ -97,8 +113,19 @@ export function createPlayaBoard(capOf) {
         if (real.has(s.token)) s.npc = false; // el stock ya lo confirma
         else if (!s.npc || now - s.at > npcGraceMs) b[i] = null;
       }
+      // Los que se quedaron sin palet debajo (se fue del suelo) bajan.
+      for (let i = 0; i < b.length; i++) {
+        if (!b[i] && up[0]?.[i]) {
+          const t = up[0][i];
+          b[i] = { token: t.token, kind: t.kind, state: 'placed', at: now };
+          up[0][i] = null;
+        }
+        for (let l = 0; l < up.length - 1; l++) if (!up[l][i] && up[l + 1][i]) [up[l][i], up[l + 1][i]] = [up[l + 1][i], null];
+      }
       const onBoard = new Set(b.filter(Boolean).map((s) => s.token));
-      for (const [hu, kind] of real) {
+      for (const layer of up) for (const c of layer) if (c) onBoard.add(c.token);
+      // Los de salida van los ultimos: asi, al apilar, quedan encima y no enterrados bajo los de entrada.
+      for (const [hu, kind] of [...real].sort((x, y) => (x[1] === 'des') - (y[1] === 'des'))) {
         if (onBoard.has(hu)) continue;
         const ghosts = b
           .map((s, i) => ({ s, i }))
@@ -109,7 +136,22 @@ export function createPlayaBoard(capOf) {
           continue;
         }
         const free = order(b.length, kind).find((j) => !b[j]);
-        if (free !== undefined) b[free] = { token: hu, kind, state: 'placed', at: now };
+        if (free !== undefined) {
+          b[free] = { token: hu, kind, state: 'placed', at: now };
+          continue;
+        }
+        // Suelo lleno (la playa de entrada suele tener muchos mas palets en stock que huecos): se apila encima, piso a piso,
+        // por el mismo lado que toca a su tipo.
+        stack: for (let l = 0; l < up.length; l++) {
+          for (const j of order(b.length, kind)) {
+            const below = l === 0 ? (b[j]?.state !== 'incoming' ? b[j] : null) : up[l - 1][j];
+            // Encima de un palet de salida no se apila nada de entrada: tiene que verse.
+            if (below && !up[l][j] && !(kind === 'rec' && below.kind === 'des')) {
+              up[l][j] = { token: hu, kind };
+              break stack;
+            }
+          }
+        }
       }
     },
 
@@ -118,6 +160,13 @@ export function createPlayaBoard(capOf) {
       return board(playaId)
         .map((s, slot) => (s && s.state !== 'incoming' ? { slot, token: s.token, kind: s.kind } : null))
         .filter(Boolean);
+    },
+
+    /** Palets apilados encima de los del suelo (solo visual): [{slot, token, kind, level}], level 1 = el primer piso de arriba. */
+    stacked(playaId) {
+      const out = [];
+      (uppers.get(playaId) ?? []).forEach((layer, l) => layer.forEach((c, slot) => c && out.push({ slot, token: c.token, kind: c.kind, level: l + 1 })));
+      return out;
     },
 
     /** Hueco donde esta ahora un palet (por su HU) en cualquier playa, o null. */

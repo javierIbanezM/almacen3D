@@ -426,14 +426,15 @@ export function createSqlSource(env) {
       const items = playaRowsById.get(playaId) ?? [];
       playaBoard.sync(playaId, items.map((r) => ({ hu: r.sku, kind: r.kind })), now);
       const bySku = new Map(items.map((r) => [r.sku, r]));
-      for (const { slot, token, kind } of playaBoard.view(playaId)) {
+      for (const { slot, token, kind, level = 0 } of [...playaBoard.view(playaId), ...playaBoard.stacked(playaId)]) {
         const pl = bySku.get(token);
         const { x, z } = slotXZ(playa, slot);
         pallets.push({
-          id: `pla-${playa.id}-${slot}`,
+          id: level > 0 ? `pla-${playa.id}-${slot}-L${level}` : `pla-${playa.id}-${slot}`,
           kind,
           where: playa.id,
           slot,
+          level,
           x,
           z,
           label: pl?.desc ?? '',
@@ -750,9 +751,28 @@ export function createSqlSource(env) {
     return [{ label: `Volviendo a la transpaleta${who}`, points: [{ nav: true, x: w.parked.x, z: w.parked.z }], onEnd: () => unparkTranspaleta(w) }];
   }
 
+  /**
+   * Albaran real de un HU que acaba de recibirse: stockSGADet lo tiene pero `huAlbaran` solo carga las zonas de la
+   * nave (602/CAB2/S2/E2), asi que un HU aun en RECEPCION_BLOQUE_* (p.ej. WH0125841) no esta ahi: se pregunta directo.
+   */
+  function lookupAlbaranReal(usuario, hu) {
+    if (!pool || !hu || huAlbaran.has(hu)) return;
+    pool
+      .request()
+      .input('hu', hu)
+      .query(`SELECT TOP 1 albaran FROM dbo.stockSGADet WHERE hu = @hu AND albaran IS NOT NULL AND albaran <> ''`)
+      .then((r) => {
+        const real = String(r.recordset[0]?.albaran ?? '').trim();
+        const st = recepcionByUser.get(usuario);
+        if (real && st) st.albaranReal = real;
+      })
+      .catch(() => {});
+  }
+
   /** Paso de recepcion del log de LUX (ver parseRecepcionStep). */
   function handleRecepcion(s) {
     if (!s.usuario) return;
+    if (s.hu && s.kind !== 'inicio') lookupAlbaranReal(s.usuario, s.hu);
     const st = recepcionByUser.get(s.usuario);
     const slot = transpaletaSlotByUsuario.get(s.usuario);
     if (s.kind === 'inicio') {
@@ -775,6 +795,7 @@ export function createSqlSource(env) {
     lastRecepcionHu.delete(s.usuario);
     // Algunos lectores dan el HU con el prefijo GS1 "00" (20 digitos); en el stock va sin el.
     const hu = raw && /^00\d{18}$/.test(raw) ? raw.slice(2) : raw;
+    lookupAlbaranReal(s.usuario, hu);
     enqueueRecepcion(s.usuario, { albaran: s.albaran, hu, notBefore: Date.now() + 2500 });
   }
 

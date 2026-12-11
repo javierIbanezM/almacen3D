@@ -62,7 +62,7 @@ export function Header(p: HeaderProps) {
         <Switch label="Iluminar vacías" on={p.lightEmpty} onChange={p.onLightEmpty} />
       </div>
       <div className="glass toggles">
-        <Switch label="Grúas" on={p.showCranes} onChange={p.onCranes} />
+        <Switch label="Trilaterales" on={p.showCranes} onChange={p.onCranes} />
       </div>
       <div className="glass live">
         <i className={p.connected && !p.stale ? 'dot on' : 'dot off'} />

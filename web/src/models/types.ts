@@ -119,6 +119,8 @@ export interface PalletItem {
   kind: 'rec' | 'des' | 'in' | 'out'
   where: string
   slot: number
+  /** Piso en que esta apilado (0 = suelo): los palets que no caben en el suelo de una playa se apilan encima. */
+  level?: number
   x: number
   z: number
   label: string

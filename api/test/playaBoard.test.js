@@ -91,3 +91,23 @@ test('un palet que deja un NPC no parpadea mientras el stock aun no lo refleja; 
   b.sync('P', [], 3 * 60_000); // pasado el margen sin aparecer en el stock: se quita
   assert.deepEqual(slots(b), []);
 });
+
+const all = (b) => [...b.view('P').map((v) => ({ ...v, level: 0 })), ...b.stacked('P')];
+
+test('playa LLENA de palets de entrada: los que sobran se apilan encima y el de salida se ve sin desplazar a nadie', () => {
+  const b = fresh();
+  const rec = Array.from({ length: 8 }, (_, i) => ({ hu: `e${i}`, kind: 'rec' }));
+  b.sync('P', rec);
+  const floor = all(b).filter((v) => v.level === 0);
+  assert.equal(floor.length, CAP);
+  assert.equal(all(b).length, 8); // 6 en el suelo + 2 encima
+  assert.deepEqual(all(b).filter((v) => v.level === 1).map((v) => v.slot).sort(), [4, 5]); // encima, por el lado de las estanterias
+  b.sync('P', [...rec, { hu: 'EXP1', kind: 'des' }]);
+  assert.deepEqual(all(b).find((v) => v.token === 'EXP1'), { slot: 0, token: 'EXP1', kind: 'des', level: 1 });
+  assert.equal(all(b).filter((v) => v.level === 0).length, CAP); // ninguno del suelo desplazado
+  // estable y, si se va uno del suelo, el de encima baja
+  b.sync('P', [...rec, { hu: 'EXP1', kind: 'des' }]);
+  assert.equal(all(b).length, 9);
+  b.sync('P', [...rec.filter((r) => r.hu !== 'e0'), { hu: 'EXP1', kind: 'des' }]);
+  assert.equal(all(b).filter((v) => v.level === 0).length, CAP);
+});
