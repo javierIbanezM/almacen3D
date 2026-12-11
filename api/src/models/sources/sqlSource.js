@@ -62,7 +62,7 @@ const WORK = 1.6; // segundos de coger o dejar un palet
  */
 // Solo las ubicaciones que modela el visor (estanterias 602/603, cabeceras CAB2/CAB3, playas de los bloques 1-3):
 // la tabla entera son ~50.000 filas y de ellas solo ~16.000 son de aqui (medido el 30-nov-2026: 1,9 s -> 0,4 s).
-const STOCK_WHERE = `WHERE ubicacion LIKE '60[23]%' OR ubicacion LIKE 'CAB[23]%' OR ubicacion LIKE '[SE][123]%' OR ubicacion LIKE 'MC%' OR ubicacion LIKE 'BUF MC%' OR ubicacion LIKE '[MRV]COL%' OR ubicacion LIKE 'COL0%' OR ubicacion IN (${EXPEDICIONES.map((e) => `'${e}'`).join(', ')})`;
+const STOCK_WHERE = `WHERE ubicacion LIKE '60[23]%' OR ubicacion LIKE 'CAB[23]%' OR ubicacion LIKE '[SE][123]%' OR ubicacion LIKE 'MC%' OR ubicacion LIKE 'BUF MC%' OR ubicacion LIKE '[MRV]COL%' OR ubicacion LIKE 'COL0%' OR ubicacion IN (${EXPEDICIONES.map((e) => `'${e}'`).join(', ')}) OR ubicacion LIKE 'VIOKOX%'`;
 const SELECT_STOCK = `SELECT referencia, propietario, hu, ubicacion, cantidad, lote, albaran FROM dbo.stockSGADet ${STOCK_WHERE}`;
 // "Huella" del stock en una sola fila (~0,1 s): si no cambia, no hace falta descargar la tabla.
 const STOCK_CHECKSUM = `SELECT COUNT(*) AS n, CHECKSUM_AGG(BINARY_CHECKSUM(hu, ubicacion, cantidad, lote, referencia, propietario)) AS h FROM dbo.stockSGADet ${STOCK_WHERE}`;
@@ -158,7 +158,8 @@ export function classifyLiveLocation(code, totalAisles) {
 export function classifyZona(code) {
   const u = String(code ?? '').trim().toUpperCase();
   // Expediciones terminadas: se dibujan como playas de salida (ficticias, ver plantLayout.js).
-  if (EXPEDICIONES.includes(u)) return { type: 'playa', kind: 'des', playa: u };
+  const agencia = u.replace(/^VIOKOX\d+$/, 'VIOKOX'); // VIOKOX1, VIOKOX2... van todas a la misma playa
+  if (EXPEDICIONES.includes(agencia)) return { type: 'playa', kind: 'des', playa: agencia };
   const mesa = /^(?:BUF )?MC ?([1-8])$/.exec(u);
   if (mesa) return { type: 'mesa', mesa: Number(mesa[1]) };
   const col = /^[MRV]?COL(\d{2})(\d{2})$/.exec(u);
@@ -881,7 +882,7 @@ export function createSqlSource(env) {
     const origen = classifyZona(ubic);
     const mesa = origen?.type === 'mesa' ? origen.mesa : huMesa.get(hu ?? code);
     if (estado === 'CERRAR' && mesa) {
-      if (origen?.type === 'playa' && EXPEDICIONES.includes(ubic)) terminarExpedicion(mesa, hu, ubic, huAlbaran.get(hu) ?? '');
+      if (origen?.type === 'playa' && EXPEDICIONES.includes(origen.playa)) terminarExpedicion(mesa, hu, ubic, huAlbaran.get(hu) ?? '');
       else huMesa.set(hu ?? code, mesa);
       return;
     }

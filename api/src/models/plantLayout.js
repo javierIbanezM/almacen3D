@@ -18,7 +18,7 @@ export const PLANT_FIRST_DOCK = 3;
 export const PLANT_LAST_DOCK = 22;
 const CAB3_SLOTS = 3;
 /** Agencias a cuya playa se llevan las expediciones terminadas en las mesas MC (el id es la ubicacion del stock). */
-export const EXPEDICIONES = ['MRW', 'LOGISTA', 'NACEX', 'FEDEX', 'PALIBEX'];
+export const EXPEDICIONES = ['MRW', 'LOGISTA', 'NACEX', 'FEDEX', 'PALIBEX', 'SUSMEDIOS', 'EXPEDICION', 'VIOKOX'];
 
 // Muros interiores (plano) entre bloques, con su puerta de 4 m; nadie los atraviesa (ver createNav).
 const WALL_B1_B2 = -2.7;
@@ -74,7 +74,7 @@ export function buildPlantLayout() {
   // Playas FICTICIAS de expediciones terminadas, en el bloque 1 pegadas al muro del bloque 2 (pasada su puerta). El
   // id es la ubicacion real del stock donde quedan los bultos ya terminados.
   EXPEDICIONES.forEach((id, i) => {
-    playas.push({ id, dock: null, kind: 'despacho', name: id, x: WALL_B1_B2 - 0.7 - 3.2, z: 11 + i * 14.5, w: 3.2, d: 12.5, cols: 4, rows: 10 });
+    playas.push({ id, dock: null, kind: 'despacho', name: id === 'SUSMEDIOS' ? 'SUS MEDIOS' : id, x: WALL_B1_B2 - 0.7 - 3.2, z: 11 + i * 14.5, w: 3.2, d: 12.5, cols: 4, rows: 10 });
   });
 
   // Pilares entre playas del bloque 2, con sus dos mini-playas de 5 huecos (202A/202B ... 210A/210B).

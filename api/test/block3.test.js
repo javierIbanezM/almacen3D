@@ -92,9 +92,9 @@ test('mesas MC: la persona esta dentro del cuadro, en el lado ancho, y desde ahi
 
 test('playas de expedicion: una por agencia, con el nombre de la ubicacion del stock', () => {
   const front = buildPlantLayout();
-  for (const id of ['MRW', 'LOGISTA', 'NACEX', 'FEDEX', 'PALIBEX']) {
-    assert.ok(front.playas.some((p) => p.id === id && p.name === id), id);
+  for (const id of ['MRW', 'LOGISTA', 'NACEX', 'FEDEX', 'PALIBEX', 'SUSMEDIOS', 'EXPEDICION', 'VIOKOX']) {
+    assert.ok(front.playas.some((p) => p.id === id), id);
     assert.deepEqual(classifyZona(id), { type: 'playa', kind: 'des', playa: id });
   }
-  assert.equal(classifyZona('SUSMEDIOS'), null);
+  for (const code of ['VIOKOX1', 'VIOKOX17', 'viokox22']) assert.equal(classifyZona(code)?.playa, 'VIOKOX', code);
 });
