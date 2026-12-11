@@ -285,6 +285,13 @@ function FootWorker({ worker, color }: { worker: Worker; color: string }) {
         <sphereGeometry args={[0.132, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2]} />
         <meshStandardMaterial color="#f8fafc" />
       </mesh>
+      {/* Bulto en las manos (personas de las mesas MC) */}
+      {worker.carrying && (
+        <mesh position={[0, 1.15, 0.38]}>
+          <boxGeometry args={[0.55, 0.4, 0.4]} />
+          <meshStandardMaterial color="#d6a15c" />
+        </mesh>
+      )}
       <Badge worker={worker} hover={hover} y={2.3} />
     </group>
   )
@@ -409,7 +416,7 @@ function Trilateral({ worker, levels }: { worker: Worker; levels: number }) {
 
 export function WorkerModel({ worker, levels }: { worker: Worker; levels: number }) {
   if (worker.role === 'trilateral') return <Trilateral worker={worker} levels={levels} />
-  if (worker.role === 'receiver') return <FootWorker worker={worker} color={ROLE_COLOR.receiver} />
+  if (worker.role === 'receiver' || worker.role === 'packer') return <FootWorker worker={worker} color={ROLE_COLOR[worker.role]} />
   return <PalletJack worker={worker} color={ROLE_COLOR[worker.role]} />
 }
 

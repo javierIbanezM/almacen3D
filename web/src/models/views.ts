@@ -1,4 +1,4 @@
-import { AISLE_GAP, BAY_W, RACK_Z0, aisleX, bayZ } from './geometry'
+import { BAY_W, RACK_Z0, aisleX, bayZ } from './geometry'
 import type { CameraView, Layout } from './types'
 
 type V3 = [number, number, number]
@@ -9,8 +9,8 @@ export interface ViewPreset {
 }
 
 export function worldBounds(layout: Layout) {
-  const xMin = -4
-  const xMax = (layout.aisles - 1) * AISLE_GAP + 5.5
+  const xMin = layout.building?.x0 ?? -4
+  const xMax = layout.building?.x1 ?? aisleX(layout.aisles - 1) + 5.5
   const zMax = bayZ(layout.bays - 1) + BAY_W / 2
   const zEnd = layout.building?.z1 ?? zMax + 4
   const cx = (xMin + xMax) / 2

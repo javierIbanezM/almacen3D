@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import { Html, MapControls, Stats } from '@react-three/drei'
 import * as THREE from 'three'
-import { BAY_W, LEVEL_H, MODULE, RACK_Z0, SIDE_OFF, SLOT_SIZE, aisleX, bayZ, slotPosition } from '../models/geometry'
+import { BAY_W, LEVEL_H, MODULE, RACK_Z0, SIDE_OFF, SLOT_SIZE, aisleBays, aisleX, bayZ, slotPosition } from '../models/geometry'
 import { positionColor } from '../models/colors'
 import { viewPreset, worldBounds } from '../models/views'
 import { STATUS_LABEL } from '../models/types'
@@ -44,6 +44,7 @@ function Racks({ layout }: { layout: Layout }) {
   const guards = useRef<THREE.InstancedMesh>(null)
   const { aisles, bays, levels } = layout
   const modules = Math.ceil(bays / MODULE)
+  const modulesOf = (a: number) => Math.ceil(aisleBays(a, aisles, bays) / MODULE)
   const postCount = aisles * 2 * (modules + 1) * 2
   const beamCount = aisles * 2 * levels * 2
 
@@ -55,14 +56,15 @@ function Racks({ layout }: { layout: Layout }) {
     if (!pm || !bm || !gm) return
     const h = levels * LEVEL_H + 0.3
     const z0 = RACK_Z0 - BAY_W / 2
-    const len = modules * MODULE * BAY_W
     let pi = 0
     let bi = 0
     for (let a = 0; a < aisles; a++) {
+      const mods = modulesOf(a)
+      const len = mods * MODULE * BAY_W
       for (const sign of [-1, 1]) {
         const cx = aisleX(a) + sign * SIDE_OFF
         for (const dx of [-0.57, 0.57]) {
-          for (let m = 0; m <= modules; m++) {
+          for (let m = 0; m <= mods; m++) {
             const z = z0 + m * MODULE * BAY_W
             tmp.position.set(cx + dx, h / 2, z)
             tmp.scale.set(0.07, h, 0.07)
@@ -82,6 +84,8 @@ function Racks({ layout }: { layout: Layout }) {
         }
       }
     }
+    pm.count = pi
+    gm.count = pi
     pm.instanceMatrix.needsUpdate = true
     bm.instanceMatrix.needsUpdate = true
     gm.instanceMatrix.needsUpdate = true

@@ -27,9 +27,10 @@
  * cada una de ellas.
  */
 import sql from 'mssql';
-import { DOCK_COUNT, DOCK_FIRST_NUM } from '../models/world.js';
+import { PLANT_FIRST_DOCK, PLANT_LAST_DOCK } from '../models/plantLayout.js';
 
-const PLAYA_RE = /^[SE]2(0[1-9]|10)(\.\d+)?$/i;
+// Playas del plano: bloque 1 (101-122) y bloque 2 (201-210 y las mini-playas A/B de los pilares). Ver plantLayout.js.
+const PLAYA_RE = /^[SE](10[1-9]|11\d|12[0-2]|20[1-9]|210|(202|204|206|208|210)[AB])(\.\d+)?$/i;
 
 /**
  * Formatos reales confirmados de "Se añade/quita bulto al albarán X":
@@ -66,7 +67,7 @@ export function classifyLogLine(descripcion) {
   return null;
 }
 
-/** true si `playa` es una de las que modela el visor (S201..S210 / E201..E210, con o sin sub-hueco). */
+/** true si `playa` es una de las que modela el visor (S = expedicion/pedido, E = preaviso/albaran; con o sin sub-hueco). */
 export function isModeledPlaya(playa) {
   return PLAYA_RE.test(String(playa ?? '').trim());
 }
@@ -74,8 +75,8 @@ export function isModeledPlaya(playa) {
 export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
   const almacen = String(env.LUX_WAREHOUSE ?? '').toUpperCase(); // mismo almacen fisico que el resto del visor
   const pollMs = Number(env.PLANIFICADOR_POLL_MS ?? 2000);
-  const dockFirst = DOCK_FIRST_NUM;
-  const dockLast = DOCK_FIRST_NUM + DOCK_COUNT - 1;
+  const dockFirst = PLANT_FIRST_DOCK;
+  const dockLast = PLANT_LAST_DOCK;
 
   const config = {
     server: env.DB_SERVER_PLANIFICADOR,
@@ -199,7 +200,7 @@ export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
       // la playa normalmente viene en el propio texto ("... en: E206"); si no, se resuelve contra
       // expediciones/preavisos (confirmado que "Se quita bulto" nunca la trae).
       const playa = classified.playa ?? (await playaDe(idplanigrid, classified.albaran, row.inOut));
-      if (!isModeledPlaya(playa)) return; // playa fuera de rango (p.ej. S101.x): no es de este modelo
+      if (!isModeledPlaya(playa)) return; // playa que no esta en el plano: no es de este modelo
       onEvent?.({ kind: classified.kind, idplanigrid, muelle, inOut: row.inOut, playa, albaran: classified.albaran });
     } catch (err) {
       onLog?.(`fallo resolviendo log ${row.id} (idplanigrid ${idplanigrid}): ${err.message}`);

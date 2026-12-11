@@ -39,11 +39,16 @@ test('classifyLogLine: ignora cualquier otra linea de la tabla logs (checks de c
   assert.equal(classifyLogLine(''), null);
 });
 
-test('isModeledPlaya: playas de muelle (S2xx/E2xx), con o sin sub-hueco, si; otras zonas (S101.x, VIOKOX30...) no', () => {
+test('isModeledPlaya: playas del plano (1xx, 2xx y mini-playas de pilar), con o sin sub-hueco, si; otras zonas (VIOKOX30...) no', () => {
   assert.equal(isModeledPlaya('S205'), true);
   assert.equal(isModeledPlaya('S202.4'), true);
   assert.equal(isModeledPlaya('E201'), true);
-  assert.equal(isModeledPlaya('S101.6'), false);
+  assert.equal(isModeledPlaya('S101.6'), true);
+  assert.equal(isModeledPlaya('E122'), true);
+  assert.equal(isModeledPlaya('E202B'), true);
+  assert.equal(isModeledPlaya('S206A.3'), true);
+  assert.equal(isModeledPlaya('E203A'), false);
+  assert.equal(isModeledPlaya('E123'), false);
   assert.equal(isModeledPlaya('VIOKOX30'), false);
   assert.equal(isModeledPlaya(null), false);
 });

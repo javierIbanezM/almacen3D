@@ -75,7 +75,7 @@ function Occupancy(p: LeftPanelProps) {
         </ul>
         <ul className="feed">
           {entities.workers
-            .filter((w) => (w.role !== 'trilateral' && w.role !== 'liveMove') || w.action !== 'Esperando')
+            .filter((w) => (w.role !== 'trilateral' && w.role !== 'liveMove' && w.role !== 'packer') || w.action !== 'Esperando')
             .slice(0, 30)
             .map((w) => (
               <li key={w.id}>

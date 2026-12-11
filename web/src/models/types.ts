@@ -29,6 +29,8 @@ export interface Dock {
   kind: 'descarga' | 'carga'
   x: number
   z: number
+  /** Carga por el costado del camion (M3): no hay puerta en la fachada. */
+  lateral?: boolean
 }
 
 export interface Pillar {
@@ -42,6 +44,8 @@ export interface Buffer {
   aisle: number
   side: 'right' | 'left'
   x: number
+  /** Huecos de la cabecera (6 en el bloque 2, 3 en el 3); si falta, 6. */
+  slots?: number
 }
 
 export interface Playa {
@@ -78,9 +82,16 @@ export interface Layout {
   roads: { entryX: number; exitX: number; laneZ: number } | null
   bulk: { x0: number; x1: number; z0: number; z1: number } | null
   rackZ0: number
+  /** Tramos de suelo y muros de una nave no rectangular (solo la distribucion real del modo sql). */
+  floors?: { x0: number; x1: number; z0: number; z1: number }[]
+  walls?: { x0: number; x1: number; z0: number; z1: number }[]
+  /** Mesas de consolidacion (MC 1-8) y colmenas del bloque 1. */
+  zones?: { id: string; kind: 'mesa' | 'colmena'; name: string; x: number; z: number; w: number; d: number }[]
+  /** Muros interiores entre bloques (dejan libres las puertas). */
+  partitions?: { x0: number; x1: number; z0: number; z1: number }[]
 }
 
-export type WorkerRole = 'loader' | 'unloader' | 'orderPicker' | 'putaway' | 'receiver' | 'trilateral' | 'liveMove'
+export type WorkerRole = 'packer' | 'loader' | 'unloader' | 'orderPicker' | 'putaway' | 'receiver' | 'trilateral' | 'liveMove'
 
 export interface Worker {
   id: string
@@ -241,6 +252,7 @@ export const ROLE_COLOR: Record<WorkerRole, string> = {
   receiver: '#facc15',
   trilateral: '#f97316',
   liveMove: '#06b6d4',
+  packer: '#ec4899',
 }
 
 export const ROLE_LABEL: Record<WorkerRole, string> = {
@@ -251,6 +263,7 @@ export const ROLE_LABEL: Record<WorkerRole, string> = {
   receiver: 'Recepción a pie (amarillo)',
   trilateral: 'Trilateral (naranja)',
   liveMove: 'Movimiento real (cian)',
+  packer: 'Mesas MC (rosa)',
 }
 
-export const ROLE_CODE: Record<WorkerRole, string> = { loader: 'C', orderPicker: 'P', putaway: 'U', unloader: 'D', receiver: 'R', trilateral: 'T', liveMove: 'M' }
+export const ROLE_CODE: Record<WorkerRole, string> = { loader: 'C', orderPicker: 'P', putaway: 'U', unloader: 'D', receiver: 'R', trilateral: 'T', liveMove: 'M', packer: 'MC' }

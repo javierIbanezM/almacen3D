@@ -140,10 +140,13 @@ function EnvironmentView({ layout }: { layout: Layout }) {
 
   // --- señalizacion del patio: separadores de muelle (amarillo discontinuo) y plazas de espera (blanco) ---
   const dockLines = useMemo(() => {
-    if (docks.length < 2) return []
-    const xs = [docks[0].x - (docks[1].x - docks[0].x) / 2, ...docks.slice(0, -1).map((d, i) => (d.x + docks[i + 1].x) / 2), docks[docks.length - 1].x + (docks[1].x - docks[0].x) / 2]
+    const rear = docks.filter((d) => !d.lateral)
+    if (rear.length < 2) return []
+    const half = (rear[1].x - rear[0].x) / 2
+    const xs = [rear[0].x - half, ...rear.slice(0, -1).map((d, i) => (d.x + rear[i + 1].x) / 2), rear[rear.length - 1].x + half]
+    const wallZ = Math.min(...rear.map((d) => d.z))
     const out: { x: number; z: number }[] = []
-    for (const x of xs) for (let z = -43; z < -14.5; z += 2.4) out.push({ x, z })
+    for (const x of xs) for (let z = -43; z < wallZ - 1; z += 2.4) out.push({ x, z })
     return out
   }, [docks])
   const dash = useInstances(dockLines.length, (set) => dockLines.forEach((l) => set(l.x, 0.02, l.z, 0.12, 0.02, 1.2)), [dockLines])
@@ -157,7 +160,7 @@ function EnvironmentView({ layout }: { layout: Layout }) {
   const stallInst = useInstances(stallLines.length, (set) => stallLines.forEach((l) => set(l.x, 0.02, l.z, 0.1, 0.02, 12, l.a)), [stallLines])
 
   // --- marcas amarillas de la calle de montacargas frente a los muelles ---
-  const apron = useInstances(60, (set) => {
+  const apron = useInstances(80, (set) => {
     if (!b) return
     for (let x = b.x0 + 1; x < b.x1 - 1; x += 2.4) set(x, 0.02, RACK_Z0 - 8.9, 1.2, 0.02, 0.12)
   }, [b])
@@ -185,7 +188,7 @@ function EnvironmentView({ layout }: { layout: Layout }) {
   // Rotulo de cada cara de estanteria: solo su letra real, la de la ubicacion (602A..., 602B...).
   const rackLabels: { x: number; text: string }[] = []
   for (let a = 0; a < aisles; a++) {
-    for (const side of [0, 1]) rackLabels.push({ x: aisleX(a) + (side ? SIDE_OFF : -SIDE_OFF), text: faceLetter(a, side, aisles) })
+    for (const side of [0, 1]) rackLabels.push({ x: aisleX(a) + (side ? SIDE_OFF : -SIDE_OFF), text: (aisles > 10 ? (a < 10 ? '2' : '3') : '') + faceLetter(a, side, aisles) })
   }
 
   return (
@@ -198,20 +201,43 @@ function EnvironmentView({ layout }: { layout: Layout }) {
         <planeGeometry args={[c.x1 - c.x0, c.z1 - c.z0]} />
         <meshStandardMaterial color="#262e3e" />
       </mesh>
-      <mesh rotation-x={-Math.PI / 2} position={[(b.x0 + b.x1) / 2, -0.01, (b.z0 + b.z1) / 2]}>
-        <planeGeometry args={[b.x1 - b.x0, b.z1 - b.z0]} />
-        <meshStandardMaterial color="#323c52" />
-      </mesh>
+      {(layout.floors ?? [b]).map((f, i) => (
+        <mesh key={`f${i}`} rotation-x={-Math.PI / 2} position={[(f.x0 + f.x1) / 2, -0.01, (f.z0 + f.z1) / 2]}>
+          <planeGeometry args={[f.x1 - f.x0, f.z1 - f.z0]} />
+          <meshStandardMaterial color="#323c52" />
+        </mesh>
+      ))}
 
       {/* muros de la nave (lateral y fondo; el frente son los muelles) */}
-      {[
-        { x: b.x0, z: (b.z0 + b.z1) / 2, sx: 0.3, sz: b.z1 - b.z0 },
-        { x: b.x1, z: (b.z0 + b.z1) / 2, sx: 0.3, sz: b.z1 - b.z0 },
-        { x: (b.x0 + b.x1) / 2, z: b.z1, sx: b.x1 - b.x0, sz: 0.3 },
-      ].map((w, i) => (
+      {(
+        layout.walls?.map((s) => ({ x: (s.x0 + s.x1) / 2, z: (s.z0 + s.z1) / 2, sx: Math.max(0.3, s.x1 - s.x0), sz: Math.max(0.3, s.z1 - s.z0) })) ?? [
+          { x: b.x0, z: (b.z0 + b.z1) / 2, sx: 0.3, sz: b.z1 - b.z0 },
+          { x: b.x1, z: (b.z0 + b.z1) / 2, sx: 0.3, sz: b.z1 - b.z0 },
+          { x: (b.x0 + b.x1) / 2, z: b.z1, sx: b.x1 - b.x0, sz: 0.3 },
+        ]
+      ).map((w, i) => (
         <mesh key={i} position={[w.x, wallH / 2, w.z]}>
           <boxGeometry args={[w.sx, wallH, w.sz]} />
           <meshStandardMaterial color="#3b4a66" transparent opacity={0.45} />
+        </mesh>
+      ))}
+
+      {(layout.zones ?? []).map((q) => (
+        <group key={q.id} position={[q.x + q.w / 2, 0, q.z + q.d / 2]}>
+          <mesh position={[0, q.kind === 'mesa' ? 0.45 : 0.9, 0]}>
+            <boxGeometry args={[q.w, q.kind === 'mesa' ? 0.9 : 1.8, q.d]} />
+            <meshStandardMaterial color={q.kind === 'mesa' ? '#b45309' : '#0891b2'} />
+          </mesh>
+          <Tag position={[0, q.kind === 'mesa' ? 1.4 : 2.4, 0]}>
+            <div className="tag">{q.name}</div>
+          </Tag>
+        </group>
+      ))}
+
+      {(layout.partitions ?? []).map((s, i) => (
+        <mesh key={`sep${i}`} position={[(s.x0 + s.x1) / 2, wallH / 2, (s.z0 + s.z1) / 2]}>
+          <boxGeometry args={[Math.max(0.4, s.x1 - s.x0), wallH, Math.max(0.4, s.z1 - s.z0)]} />
+          <meshStandardMaterial color="#cbd5e1" emissive="#475569" />
         </mesh>
       ))}
 

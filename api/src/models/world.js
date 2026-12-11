@@ -7,20 +7,21 @@
  * Los pasillos de estanteria corren a lo largo de +z y solo los recorren las trilaterales.
  * Cada pasillo tiene un rack a cada lado; los racks de pasillos contiguos van espalda con espalda.
  */
-export const AISLE_GAP = 4.5;
-export const BAY_W = 0.9; // paso entre palets: 0,8 m del palet de punta + 0,1 m de holgura
+export const AISLE_GAP = 4.45;
+export const BLOCK_GAP = 1.1; // hueco de mas entre el bloque 2 (pasillos 0-9) y el bloque 3 (10-19)
+export const BAY_W = 0.938; // paso entre palets de punta segun el plano (3 por modulo de 2,8 m)
 export const LEVEL_H = 1.15;
 export const SIDE_OFF = 1.6; // eje del pasillo -> centro del palet
 export const RACK_HALF = 0.6; // media profundidad del rack (palet de 1,2 m)
 export const MODULE = 3; // palets por modulo (entre dos montantes)
-export const RACK_Z0 = 18.5;
+export const RACK_Z0 = 20;
 
 export const DOCK_WALL_Z = -13.5;
 export const TRUCK_LEN = 13.6; // semirremolque estandar: 33 palets europeos (11 filas x 3)
 export const TRUCK_Z = -14.1 - TRUCK_LEN / 2; // centro del remolque con el culo contra el muelle
 export const MOUTH_Z = -12.4; // boca del muelle, por dentro de la nave
 export const DEEP_Z = TRUCK_Z - TRUCK_LEN / 2 + 1; // fondo del remolque
-export const CORRIDOR_Z = 7.3; // calle entre las playas y las entradas de pasillo
+export const CORRIDOR_Z = 9.5; // calle entre las playas y las entradas de pasillo
 export const LANE_Z = -38; // calle este-oeste del patio
 export const TURN_Z = -50; // fin de la maniobra: camion mirando al sur, listo para retroceder
 export const STALL_Z = -64;
@@ -33,13 +34,13 @@ export const STALL_ANGLE = 0.55;
 // en la direccion del camion. Va en vertical, alineada con el remolque y delante de su muelle.
 export const PLAYA_COLS = 3;
 export const PLAYA_ROWS = 11;
-export const PLAYA_PX = 0.9; // paso en x: 0,8 m del palet + holgura
-export const PLAYA_PZ = 1.3; // paso en z: 1,2 m del palet + holgura
+export const PLAYA_PX = 0.8; // paso en x: 0,8 m del palet + holgura
+export const PLAYA_PZ = 1.25; // paso en z: 1,2 m del palet + holgura
 export const PLAYA_W = PLAYA_COLS * PLAYA_PX; // 2,7 m
 export const PLAYA_D = PLAYA_ROWS * PLAYA_PZ; // 14,3 m
-export const PLAYA_Z0 = -9.5; // 4,6 m de apron desde el culo del camion (ver DOCK_WALL_Z)
+export const PLAYA_Z0 = -8.2; // 4,6 m de apron desde el culo del camion (ver DOCK_WALL_Z)
 export const BUF_SLOTS = 6;
-export const BUF_PITCH = 1.3; // palet con su lado largo (1,2 m) en el sentido de marcha de la transpaleta + holgura
+export const BUF_PITCH = 0.85; // 6 huecos en 5,1 m (plano): palet con su lado corto (0,8 m) a lo largo de la cabecera
 
 // Junto a cada pilar de la marquesina, en el hueco entre el pilar y la playa, hay dos filas de 5 huecos en
 // linea (en profundidad): una hacia los camiones y otra hacia el interior. Van con la playa PAR del pilar
@@ -55,7 +56,7 @@ export const DOCK_COUNT = 10;
 export const DOCK_FIRST_NUM = 5;
 export const PLAYA_FIRST_NUM = 201;
 
-export const aisleX = (aisle) => aisle * AISLE_GAP;
+export const aisleX = (aisle) => aisle * AISLE_GAP + (aisle >= 10 ? BLOCK_GAP : 0);
 export const bayZ = (bay) => RACK_Z0 + bay * BAY_W;
 
 export function buildFrontLayout(aisles, bays, { pillarsAtPlayaMid = false } = {}) {
@@ -171,7 +172,7 @@ export function slotXZ(playa, i) {
 
 /** Hueco i (0 = el mas cercano a la boca del pasillo) de una zona de 6 palets. */
 export function bufferSlotXZ(buf, i) {
-  return { x: buf.x, z: RACK_Z0 - 1.2 - i * BUF_PITCH };
+  return { x: buf.x, z: RACK_Z0 - 1.6 - i * BUF_PITCH };
 }
 
 /**
@@ -291,6 +292,10 @@ export function createNav(front, aisles, bays) {
   const PILLAR_R = 0.4;
   for (const p of front.pillars ?? []) hardRects.push([p.x - PILLAR_R - PAD, p.x + PILLAR_R + PAD, p.z - PILLAR_R - PAD, p.z + PILLAR_R + PAD]);
 
+  // Mesas de consolidacion y colmenas: nadie las atraviesa.
+  for (const q of front.zones ?? []) hardRects.push([q.x - PAD, q.x + q.w + PAD, q.z - PAD, q.z + q.d + PAD]);
+  for (const w of front.partitions ?? []) hardRects.push([w.x0 - PAD, w.x1 + PAD, w.z0 - PAD, w.z1 + PAD]);
+
   // "Blandos" (mercancia): playas y zonas de entrada/salida de pasillo. Un NPC que no vaya A ESA zona no la
   // cruza por encima de los palets (se evita al enrutar), pero el que SI trabaja ahi entra en linea recta por
   // su propia columna (tramo final sin "nav"), sin pasar por este chequeo. Solo se evita si queda hueco real
@@ -298,13 +303,14 @@ export function createNav(front, aisles, bays) {
   // para no dejar el almacen intransitable.
   const softRects = [];
   const minGap = front.docks.length > 1 ? Math.abs(front.docks[1].x - front.docks[0].x) : Infinity;
-  if (front.playas && minGap > (front.playas[0]?.w ?? 0) + 2) {
+  if (front.playas && minGap > (front.playas[0]?.w ?? 0) + 1.2) {
     for (const p of front.playas) softRects.push([p.x - PAD, p.x + p.w + PAD, p.z - PAD, p.z + p.d + PAD]);
   }
-  const bufLen = BUF_SLOTS * BUF_PITCH + 0.1;
-  const bufZc = RACK_Z0 - 0.6 - bufLen / 2;
   const bufHalfW = 0.6;
-  for (const buf of front.buffers ?? []) softRects.push([buf.x - bufHalfW - PAD, buf.x + bufHalfW + PAD, bufZc - bufLen / 2 - PAD, bufZc + bufLen / 2 + PAD]);
+  for (const buf of front.buffers ?? []) {
+    const z1 = RACK_Z0 - 1.2;
+    softRects.push([buf.x - bufHalfW - PAD, buf.x + bufHalfW + PAD, z1 - (buf.slots ?? BUF_SLOTS) * BUF_PITCH - 0.1 - PAD, z1 + PAD]);
+  }
 
   const rects = [...hardRects, ...softRects];
 
@@ -313,15 +319,17 @@ export function createNav(front, aisles, bays) {
   const inObstacle = (x, z, pad = 0) =>
     hardRects.some((r) => x >= r[0] + PAD - pad && x <= r[1] - PAD + pad && z >= r[2] + PAD - pad && z <= r[3] - PAD + pad);
   const inRect = (x, z) => rects.some((r) => x >= r[0] && x <= r[1] && z >= r[2] && z <= r[3]);
-  const doorAt = (x, z) => z < DOCK_WALL_Z + 0.5 && z > DEEP_Z - 2 && front.docks.some((d) => Math.abs(x - d.x) < 1.3);
+  const doorAt = (x, z) => front.docks.some((d) => Math.abs(x - d.x) < 1.3 && z < (d.z ?? DOCK_WALL_Z) + 0.5 && z > DEEP_Z - 8);
+  // La nave no tiene por que ser un rectangulo: con `floors` se camina por cualquiera de sus tramos.
+  const floors = front.floors ?? [{ ...b, z0: DOCK_WALL_Z }];
+  const insideBuilding = (x, z) => x >= b.x0 + 0.3 && x <= b.x1 - 0.3 && floors.some((f) => x >= f.x0 && x <= f.x1 && z >= f.z0 + 0.5 && z <= f.z1 - 0.3);
 
   const walk = new Uint8Array(nx * nz);
   for (let j = 0; j < nz; j++) {
     for (let i = 0; i < nx; i++) {
       const x = gx0 + (i + 0.5) * CELL;
       const z = gz0 + (j + 0.5) * CELL;
-      const inside = x >= b.x0 + 0.3 && x <= b.x1 - 0.3 && z >= DOCK_WALL_Z + 0.5 && z <= b.z1 - 0.3;
-      walk[j * nx + i] = inside ? (inRect(x, z) ? 0 : 1) : doorAt(x, z) ? 1 : 0;
+      walk[j * nx + i] = insideBuilding(x, z) ? (inRect(x, z) ? 0 : 1) : doorAt(x, z) ? 1 : 0;
     }
   }
 

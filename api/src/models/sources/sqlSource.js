@@ -1,18 +1,17 @@
 import { classifyAbc, distanceToDock, rackNumber, zoneFor } from '../domain.js';
 import { createTaskEngine, mkWorker } from '../taskEngine.js';
 import {
-  BUF_SLOTS,
   LANE_Z,
   LEVEL_H,
   SPAWN_Z,
   STALL_Z,
   TRUCK_Z,
+  DOCK_WALL_Z,
   TURN_Z,
   YARD_Z,
   advance,
   aisleX,
   bayZ,
-  buildFrontLayout,
   bufferSlotXZ,
   chamfer,
   createNav,
@@ -20,6 +19,7 @@ import {
   slotXZ,
   truckSlotXZ,
 } from '../world.js';
+import { buildPlantLayout, BLOCK_AISLES, PLANT_AISLES, PLANT_BAYS, EXPEDICIONES } from '../plantLayout.js';
 import { createMovementWatcher } from '../../watcher/movementWatcher.js';
 import { createPlanificadorWatcher } from '../../watcher/planificadorWatcher.js';
 import { createTrilateralDriver } from '../trilateralDriver.js';
@@ -60,18 +60,20 @@ const WORK = 1.6; // segundos de coger o dejar un palet
  * Los niveles 2 y 3 tampoco existen en ninguna cara: de la 1 se pasa directamente a la 4 (mismo tratamiento
  * que las bahias que faltan: ni se generan como huecos libres ni se aceptan si llegan en un dato real).
  */
-// Solo las ubicaciones que modela el visor (estanteria 602, cabeceras CAB2, playas S2xx/E2xx y sus mini-playas):
+// Solo las ubicaciones que modela el visor (estanterias 602/603, cabeceras CAB2/CAB3, playas de los bloques 1-3):
 // la tabla entera son ~50.000 filas y de ellas solo ~16.000 son de aqui (medido el 30-nov-2026: 1,9 s -> 0,4 s).
-const STOCK_WHERE = `WHERE ubicacion LIKE '602%' OR ubicacion LIKE 'CAB2%' OR ubicacion LIKE 'S2%' OR ubicacion LIKE 'E2%'`;
+const STOCK_WHERE = `WHERE ubicacion LIKE '60[23]%' OR ubicacion LIKE 'CAB[23]%' OR ubicacion LIKE '[SE][123]%' OR ubicacion LIKE 'MC%' OR ubicacion LIKE 'BUF MC%' OR ubicacion LIKE '[MRV]COL%' OR ubicacion LIKE 'COL0%' OR ubicacion IN (${EXPEDICIONES.map((e) => `'${e}'`).join(', ')})`;
 const SELECT_STOCK = `SELECT referencia, propietario, hu, ubicacion, cantidad, lote, albaran FROM dbo.stockSGADet ${STOCK_WHERE}`;
 // "Huella" del stock en una sola fila (~0,1 s): si no cambia, no hace falta descargar la tabla.
 const STOCK_CHECKSUM = `SELECT COUNT(*) AS n, CHECKSUM_AGG(BINARY_CHECKSUM(hu, ubicacion, cantidad, lote, referencia, propietario)) AS h FROM dbo.stockSGADet ${STOCK_WHERE}`;
 const FULL_READ_MS = 30_000;
 
-const RACK_ZONE = '602';
-const CAB_PREFIX = 'CAB2';
+// Una entrada por bloque de estanterias: el bloque 2 son los pasillos 0-9 y el bloque 3 los 10-19 (misma estructura).
+const BLOCKS = [
+  { zone: '602', cab: 'CAB2', firstBay: 12, bays: 120 },
+  { zone: '603', cab: 'CAB3', firstBay: 9, bays: 123 },
+];
 const LETTER_A = 'A'.charCodeAt(0);
-const BAY_FIRST_NUM = 12; // la bahia real empieza en 12, no en 1
 const MISSING_BAY_FIRST = 69;
 const MISSING_BAY_LAST = 74;
 const isMissingBay = (bahiaNum) => bahiaNum >= MISSING_BAY_FIRST && bahiaNum <= MISSING_BAY_LAST;
@@ -82,20 +84,25 @@ const isMissingLevel = (nivelNum) => nivelNum >= MISSING_LEVEL_FIRST && nivelNum
 
 /** Reconstruye el codigo de ubicacion real (602 + cara + bahia + nivel + "01") a partir de la posicion interna. */
 export function encodeUbicacion(aisle, side, bay, level, totalAisles) {
-  const pair = totalAisles - 1 - aisle;
+  const block = Math.floor(aisle / BLOCK_AISLES);
+  const { zone, firstBay } = BLOCKS[block];
+  const pair = blockSize(totalAisles) - 1 - (aisle % BLOCK_AISLES);
   const letterIdx = pair * 2 + (side === 1 ? 0 : 1);
   const letter = String.fromCharCode(LETTER_A + letterIdx);
-  const bahia = String(bay + BAY_FIRST_NUM).padStart(3, '0');
+  const bahia = String(bay + firstBay).padStart(3, '0');
   const nivel = String(level + 1).padStart(2, '0');
-  return `${RACK_ZONE}${letter}${bahia}${nivel}01`;
+  return `${zone}${letter}${bahia}${nivel}01`;
 }
 
 /** Letra de cara (A, B, C...) -> (pasillo interno, lado). Ver cabecera del fichero. */
+/** Pasillos de cada bloque (con menos de 10 en total, p.ej. en pruebas, solo hay bloque 2). */
+const blockSize = (totalAisles) => Math.min(totalAisles, BLOCK_AISLES);
+
 export function decodeFaceLetter(letter, totalAisles) {
   const idx = String(letter).toUpperCase().charCodeAt(0) - LETTER_A;
-  if (idx < 0 || idx >= totalAisles * 2) return null;
+  if (idx < 0 || idx >= blockSize(totalAisles) * 2) return null;
   const pair = Math.floor(idx / 2);
-  const aisle = totalAisles - 1 - pair;
+  const aisle = blockSize(totalAisles) - 1 - pair;
   const side = idx % 2 === 0 ? 1 : 0; // 0 = derecha (D, salida, roja) · 1 = izquierda (I, entrada, verde)
   return { aisle, side };
 }
@@ -103,20 +110,23 @@ export function decodeFaceLetter(letter, totalAisles) {
 /** Parsea un codigo de `ubicacion` real. Devuelve null si no coincide con ninguno de los tres formatos. */
 export function parseUbicacion(ubicacion, totalAisles) {
   const u = String(ubicacion ?? '').trim().toUpperCase();
-  if (u.startsWith(RACK_ZONE) && u.length >= 9) {
+  const blockOf = (key) => BLOCKS.findIndex((b, i) => u.startsWith(b[key]) && i * BLOCK_AISLES < totalAisles);
+  const rackBlock = blockOf('zone');
+  if (rackBlock >= 0 && u.length >= 9) {
     const face = decodeFaceLetter(u[3], totalAisles);
     if (!face) return null;
     const bahiaNum = Number(u.slice(4, 7));
     if (isMissingBay(bahiaNum)) return null; // bahias 69-74: no existen en ninguna cara
     const nivelNum = Number(u.slice(7, 9));
     if (isMissingLevel(nivelNum)) return null; // niveles 2-3: no existen en ninguna cara
-    return { type: 'rack', aisle: face.aisle, side: face.side, bay: bahiaNum - BAY_FIRST_NUM, level: nivelNum - 1 };
+    return { type: 'rack', aisle: face.aisle + rackBlock * BLOCK_AISLES, side: face.side, bay: bahiaNum - BLOCKS[rackBlock].firstBay, level: nivelNum - 1 };
   }
-  if (u.startsWith(CAB_PREFIX) && u.length > CAB_PREFIX.length + 1) {
-    const face = decodeFaceLetter(u[CAB_PREFIX.length], totalAisles);
+  const cabBlock = blockOf('cab');
+  if (cabBlock >= 0 && u.length > 5) {
+    const face = decodeFaceLetter(u[4], totalAisles);
     if (!face) return null;
-    const slot = Number(u.slice(CAB_PREFIX.length + 1)) - 1;
-    return { type: 'cab', aisle: face.aisle, side: face.side === 0 ? 'right' : 'left', slot };
+    const slot = Number(u.slice(5)) - 1;
+    return { type: 'cab', aisle: face.aisle + cabBlock * BLOCK_AISLES, side: face.side === 0 ? 'right' : 'left', slot };
   }
   if ((u[0] === 'S' || u[0] === 'E') && /^\d{3}(\.\d+)?$/.test(u.slice(1))) {
     // El feed de movimientos en vivo (p_visorMovimiento) añade a veces un sub-hueco, p.ej. "S210.6": se ignora,
@@ -141,11 +151,30 @@ export function classifyLiveLocation(code, totalAisles) {
   return parseUbicacion(code, totalAisles);
 }
 
+/**
+ * Zonas de preparacion de pedidos del bloque 1: mesas de consolidacion ("MC 2", "MC2", "BUF MC 7") y la hilera de
+ * colmenas ("MCOL0206", "RCOL0103", "VCOL0101", "COL0209": modulo + posicion; `t` = fraccion a lo largo de la hilera).
+ */
+export function classifyZona(code) {
+  const u = String(code ?? '').trim().toUpperCase();
+  // Expediciones terminadas: se dibujan como playas de salida (ficticias, ver plantLayout.js).
+  if (EXPEDICIONES.includes(u)) return { type: 'playa', kind: 'des', playa: u };
+  const mesa = /^(?:BUF )?MC ?([1-8])$/.exec(u);
+  if (mesa) return { type: 'mesa', mesa: Number(mesa[1]) };
+  const col = /^[MRV]?COL(\d{2})(\d{2})$/.exec(u);
+  if (col) return { type: 'colmena', t: Math.min(1, (Math.min(4, Math.max(1, Number(col[1]))) - 1 + Math.min(40, Number(col[2])) / 40) / 4) };
+  return null;
+}
+
+// Viajes que puede tener en cola la persona de una mesa; si se terminan mas de golpe, el resto sale ya en su playa.
+const MAX_VIAJES_MESA = 5;
+
 export function createSqlSource(env) {
-  const aisles = Number(env.AISLES ?? 10);
-  const bays = Number(env.BAYS ?? 120);
+  // La nave es la del plano (ver plantLayout.js): AISLES/BAYS del .env no aplican a este modo.
+  const aisles = PLANT_AISLES;
+  const bays = PLANT_BAYS;
   const levels = Number(env.LEVELS ?? 11);
-  const front = buildFrontLayout(aisles, bays, { pillarsAtPlayaMid: true });
+  const front = buildPlantLayout();
   // Las mini-playas de 5 huecos junto a cada pilar (ver world.js) solo las usa este modo: se añaden aqui al
   // layout/playaById propios, sin tocar front.playas (que usan tambien demo/events).
   const allPlayas = [...front.playas, ...front.pillarSlots];
@@ -173,8 +202,9 @@ export function createSqlSource(env) {
   const byId = new Map();
   for (let a = 0; a < aisles; a++) {
     for (let s = 0; s < 2; s++) {
-      for (let b = 0; b < bays; b++) {
-        if (isMissingBay(b + BAY_FIRST_NUM)) continue; // bahias 69-74: no existen, no se generan como huecos libres
+      const block = BLOCKS[Math.floor(a / BLOCK_AISLES)];
+      for (let b = 0; b < block.bays; b++) {
+        if (isMissingBay(b + block.firstBay)) continue; // bahias 69-74: no existen, no se generan como huecos libres
         for (let l = 0; l < levels; l++) {
           if (isMissingLevel(l + 1)) continue; // niveles 2-3: no existen, no se generan como huecos libres
           const ubic = encodeUbicacion(a, s, b, l, aisles);
@@ -220,7 +250,7 @@ export function createSqlSource(env) {
 
   /** Referencia de una bajada: por el HU o contenedor (con o sin el prefijo GS1 "00") o por lo que hay ahora en ese hueco. */
   function referenciaDe(origen) {
-    if (/^602[A-Z]/.test(origen)) return byId.get(origen)?.desc ?? null;
+    if (/^60[23][A-Z]/.test(origen)) return byId.get(`${origen.slice(0, 9)}01`)?.desc ?? null;
     const sin00 = /^00\d{18}$/.test(origen) ? origen.slice(2) : null;
     return huReferencia.get(origen) ?? huRefConocidas.get(origen) ?? (sin00 && (huReferencia.get(sin00) ?? huRefConocidas.get(sin00))) ?? null;
   }
@@ -277,7 +307,7 @@ export function createSqlSource(env) {
     bajadasDirty = true;
     // HU/contenedor que aun no conocemos (p.ej. creado hace menos de una hora): se pregunta al stock ahora, que
     // todavia existe; despues puede desaparecer y ya no habria forma de saberlo.
-    if (!evt.ref && !/^602[A-Z]/.test(b.origen) && pool) {
+    if (!evt.ref && !/^60[23][A-Z]/.test(b.origen) && pool) {
       const hu = /^00\d{18}$/.test(b.origen) ? b.origen.slice(2) : b.origen;
       pool
         .request()
@@ -316,6 +346,62 @@ export function createSqlSource(env) {
   const takenFromPlaya = new Map(); // hu -> cuando se lo llevo el NPC
 
   /** Lee stockSGADet (si ha cambiado) y actualiza la rejilla + playas/cabeceras. Devuelve las posiciones que cambiaron. */
+  // --- personas de las mesas de consolidacion: llevan a las playas de expedicion SOLO lo que se termina en su mesa ---
+  const mesaQueues = Array.from({ length: 8 }, () => []);
+  const huMesa = new Map(); // HU/contenedor -> numero de la mesa MC donde se dejo
+  const expedidos = new Set(); // HU terminados en una mesa: lo unico que se pinta en las playas de expedicion
+
+  /** Un bulto terminado en la mesa `mesa` pasa a la zona de expedicion `ubic`: lo lleva la persona de esa mesa. */
+  function terminarExpedicion(mesa, hu, ubic, pedido) {
+    const destino = classifyZona(ubic);
+    if (destino?.type !== 'playa' || expedidos.has(hu)) return;
+    expedidos.add(hu);
+    huMesa.delete(hu);
+    console.log(`[stock] expedicion terminada ${pedido} (${hu}): MC ${mesa} -> ${ubic}`);
+    const queue = mesaQueues[mesa - 1];
+    if (queue.length >= MAX_VIAJES_MESA) return;
+    const to = endpointFor(destino, false, hu);
+    liveHandledHu.add(hu);
+    queue.push({ hu, to, label: `expedición ${pedido || hu} a ${ubic}` });
+  }
+
+  /** Cambio de ubicacion visto en el stock (el log de LUX no registra el traslado a la zona de expedicion). */
+  function detectarExpedicion(hu, before, ubic, albaran) {
+    const origen = before ? classifyZona(before) : null;
+    const mesa = origen?.type === 'mesa' ? origen.mesa : !before ? huMesa.get(hu) : undefined;
+    if (mesa) terminarExpedicion(mesa, hu, ubic, String(albaran ?? '').trim());
+  }
+
+  /** Puesto de la persona de una mesa (dentro del cuadro) y hacia donde mira (a la mesa). */
+  function puestoMesa(mesa) {
+    const m = front.zones.find((z) => z.id === `MC${mesa}`);
+    return { casa: m.dentro, mirando: Math.atan2(m.x + m.w / 2 - m.dentro.x, m.z + m.d / 2 - m.dentro.z) };
+  }
+
+  function makeMesaTask(mesa) {
+    const { casa, mirando } = puestoMesa(mesa);
+    const mirarMesa = (w) => {
+      w.heading = mirando;
+    };
+    return function mesaTask(w) {
+      const job = mesaQueues[mesa - 1].shift();
+      if (!job) return Math.hypot(w.x - casa.x, w.z - casa.z) > 0.3 ? [{ label: `Volviendo a la mesa MC ${mesa}`, points: [{ nav: true, ...casa }], onEnd: () => mirarMesa(w) }] : (mirarMesa(w), null);
+      return [
+        { label: `Recogiendo ${job.label}`, points: [{ nav: true, ...casa }], wait: 1.5, onArrive: () => mirarMesa(w), onEnd: () => { w.carrying = true; } },
+        {
+          label: `Llevando ${job.label}`,
+          points: [{ nav: true, ...job.to.point }],
+          wait: 1,
+          onEnd: () => {
+            w.carrying = false;
+            liveHandledHu.delete(job.hu);
+            job.to.done?.();
+          },
+        },
+      ];
+    };
+  }
+
   async function refresh() {
     const ck = (await pool.request().query(STOCK_CHECKSUM)).recordset[0];
     const huella = `${ck?.n}:${ck?.h}`;
@@ -343,8 +429,10 @@ export function createSqlSource(env) {
         if (row.albaran != null && String(row.albaran).trim()) newHuAlbaran.set(hu, String(row.albaran).trim());
         const before = huUbicacion.get(hu);
         if (before && before !== ubic) huMovedFrom.set(hu, { from: before, at: Date.now() });
+        if (huUbicacion.size && before !== ubic) detectarExpedicion(hu, before, ubic, row.albaran);
       }
-      const loc = parseUbicacion(row.ubicacion, aisles);
+      const zona = classifyZona(row.ubicacion);
+      const loc = parseUbicacion(row.ubicacion, aisles) ?? (zona?.type === 'playa' ? zona : null);
       if (!loc) continue;
       const data = {
         sku: row.hu != null ? String(row.hu) : null,
@@ -361,6 +449,7 @@ export function createSqlSource(env) {
         if (data.sku && liveHandledHu.has(data.sku)) continue;
         cabRows.push({ ...loc, ...data });
       } else if (loc.type === 'playa') {
+        if (zona?.type === 'playa' && !expedidos.has(data.sku)) continue; // expediciones: solo lo terminado en una mesa
         if (data.sku && liveHandledHu.has(data.sku)) continue;
         playaRows.push({ ...loc, ...data });
       }
@@ -405,7 +494,7 @@ export function createSqlSource(env) {
       const buf = bufOf(Number(aisle), side);
       if (!buf) continue;
       group.sort(byHu);
-      group.slice(0, BUF_SLOTS).forEach((c, slot) => {
+      group.slice(0, buf.slots).forEach((c, slot) => {
         const { x, z } = bufferSlotXZ(buf, slot);
         pallets.push({ id: `cab-${buf.id}-${slot}`, kind: side === 'left' ? 'in' : 'out', where: buf.id, slot, x, z, label: c.desc ?? '', alta: true, sku: c.sku, desc: c.desc, client: c.client, qty: c.qty, lot: c.lot });
       });
@@ -509,7 +598,7 @@ export function createSqlSource(env) {
   // (quieto en el sitio de origen Y en las horquillas del NPC).
   const liveHandledHu = new Set();
 
-  const classifyLiveLoc = (code) => classifyLiveLocation(code, aisles);
+  const classifyLiveLoc = (code) => classifyLiveLocation(code, aisles) ?? classifyZona(code);
 
   // Solo lo usan movimientos de TRANSPALETA (puerta externa, o cualquier combinacion que no sea rack<->cab:
   // ver handleResolvedMove) -- nunca el de la trilateral, que calcula su propio punto dentro del pasillo. Una
@@ -522,7 +611,15 @@ export function createSqlSource(env) {
     if (loc.type === 'cab') {
       const buf = bufOf(loc.aisle, loc.side);
       if (!buf) return null;
-      return bufferSlotXZ(buf, Math.max(0, Math.min(BUF_SLOTS - 1, loc.slot ?? 0)));
+      return bufferSlotXZ(buf, Math.max(0, Math.min(buf.slots - 1, loc.slot ?? 0)));
+    }
+    if (loc.type === 'mesa') {
+      const m = front.zones.find((z) => z.id === `MC${loc.mesa}`);
+      return m ? { ...m.fuera } : null;
+    }
+    if (loc.type === 'colmena') {
+      const c = front.zones.find((z) => z.id === 'COLMENAS');
+      return c ? { x: c.x + c.w + 0.8, z: c.z + c.d * loc.t } : null;
     }
     return null; // playa: ver playaEndpoint
   }
@@ -569,9 +666,8 @@ export function createSqlSource(env) {
    *  - cabecera <-> estanteria: trilateral.
    *  - cabecera <-> playa (entrada o salida), o cualquier combinacion con un extremo fuera de este almacen
    *    (ni 602, ni CAB2, ni E2xx/S2xx):
-   *    transpaleta. El extremo "de fuera" se sustituye por una puerta externa: la de la playa 210
-   *    (front.externalDoor) para todo en general, o la opuesta junto a la playa 201 (front.externalDoor2) si
-   *    la zona de fuera es CAB3/603 (la otra zona de cabeceras/estanteria, al otro lado del almacen).
+   *    transpaleta. El extremo "de fuera" se sustituye por una puerta externa: la del bloque 3 (front.externalDoor2)
+   *    si la parte que si es de la nave esta en ese bloque, y la del bloque 1 (front.externalDoor) si no.
    *    El bulto aparece ahi si el origen es de fuera, o el operario lo lleva ahi y desaparece si el destino lo es.
    *  Movimientos con los dos extremos fuera de este almacen se ignoran (no hay nada que animar aqui).
    */
@@ -580,6 +676,12 @@ export function createSqlSource(env) {
     const destLoc = classifyLiveLoc(mov.destino);
     if (!origLoc && !destLoc) {
       console.log(`[lux] movimiento ${mov.identificador} fuera de este almacen (${mov.origen} -> ${mov.destino}), se ignora`);
+      return;
+    }
+    if (destLoc?.type === 'mesa' && mov.hu) huMesa.set(mov.hu, destLoc.mesa);
+    // De una mesa a expedicion lo lleva la persona de la mesa, no una transpaleta.
+    if (origLoc?.type === 'mesa' && classifyZona(mov.destino)?.type === 'playa' && mov.hu) {
+      terminarExpedicion(origLoc.mesa, mov.hu, mov.destino, mov.referencia ?? '');
       return;
     }
     const label = mov.referencia || mov.hu || mov.identificador;
@@ -600,11 +702,11 @@ export function createSqlSource(env) {
       }
       return;
     }
-    // La puerta externa a usar depende de que zona de fuera es: CAB3/603 es la OTRA zona de cabeceras/estanteria
-    // (otra trilateral, al otro lado del almacen), as que entra/sale por la puerta opuesta (externalDoor2).
-    const outsideCode = origLoc ? mov.destino : mov.origen;
-    const door = /^(CAB3|603)/i.test(String(outsideCode ?? '').trim()) ? front.externalDoor2 : front.externalDoor;
-    console.log(`[lux] movimiento ${mov.identificador}${who} (puerta externa${door === front.externalDoor2 ? ' opuesta' : ''}): ${mov.origen} -> ${mov.destino} (${label})`);
+    // La puerta externa a usar depende de la parte que SI es de la nave: si esta en el bloque 3 sale/entra por su lado.
+    const inside = origLoc ?? destLoc;
+    const inBlock3 = inside.type === 'playa' ? inside.playa.startsWith('3') : inside.aisle >= BLOCK_AISLES;
+    const door = inBlock3 ? front.externalDoor2 : front.externalDoor;
+    console.log(`[lux] movimiento ${mov.identificador}${who} (puerta externa${door === front.externalDoor2 ? ' bloque 3' : ''}): ${mov.origen} -> ${mov.destino} (${label})`);
     if (origLoc) {
       const from = endpointFor(origLoc, true, mov.hu);
       enqueueTranspaleta(mov.usuario, { fromPoint: from.point, toPoint: door, onPicked: from.done, label, usuario: mov.usuario, hu: mov.hu });
@@ -630,7 +732,7 @@ export function createSqlSource(env) {
     if (origen && origen === destino) origen = huMovedFrom.get(hu)?.from ?? '';
     // Una transpaleta no saca palets de la estanteria: si el stock aun lo tiene en un hueco de rack, es que la
     // trilateral acaba de bajarlo a la cabecera de salida de esa calle (segunda letra de la pareja de caras).
-    if (/^602[A-Z]/.test(origen)) origen = exitCabeceraOf(origen);
+    if (/^60[23][A-Z]/.test(origen)) origen = exitCabeceraOf(origen);
     handleResolvedMove({ identificador: mov.identificador, usuario: mov.usuario, hu, origen, destino, qty: mov.qty, referencia: null, propietario: null, codigo: null });
     return true;
   }
@@ -706,7 +808,7 @@ export function createSqlSource(env) {
         recepcionByUser.set(usuario, st);
         return { playa: playaById.get(where.playaId), slot: where.slot };
       }
-      const pid = /^[SE](2\d\d[AB]?)/.exec(huUbicacion.get(hu) ?? '')?.[1];
+      const pid = /^[SE]([123]\d\d[AB]?)/.exec(huUbicacion.get(hu) ?? '')?.[1];
       if (pid && playaById.has(pid)) {
         st.playaId = pid;
         recepcionByUser.set(usuario, st);
@@ -726,7 +828,8 @@ export function createSqlSource(env) {
     const stRec = recepcionByUser.get(job.usuario);
     const real = (hu && huAlbaran.get(hu)) || stRec?.albaranReal || null;
     if (real && stRec && stRec.albaranReal !== real) stRec.albaranReal = real;
-    const label = `Recepcionando albarán ${real ?? albaran}${who}`;
+    const preparacion = job.recepcion.tipo === 'preparacion';
+    const label = preparacion ? `Preparando pedido ${real ?? albaran}${who}` : `Recepcionando albarán ${real ?? albaran}${who}`;
     w.liveUser = job.usuario ?? null;
     w.idleAction = label;
     // Un palet recien dado de alta tarda un momento en aparecer en su playa en el stock: se espera a verlo ahi.
@@ -739,7 +842,7 @@ export function createSqlSource(env) {
     if (playa && palletSlot !== null) target = { x: playa.x + playa.w + 0.7, z: slotXZ(playa, palletSlot).z }; // junto a ese palet
     else if (playa) target = { x: playa.x + playa.w / 2, z: playa.z + playa.d + 1.2 }; // delante de la playa
     const legs = [];
-    if (!w.onFoot) legs.push({ label: `Aparcando la transpaleta para recepcionar${who}`, points: [{ nav: true, ...parkingSpot(slot) }], onEnd: () => parkTranspaleta(w) });
+    if (!w.onFoot) legs.push({ label: `Aparcando la transpaleta para ${preparacion ? 'preparar el pedido' : 'recepcionar'}${who}`, points: [{ nav: true, ...parkingSpot(slot) }], onEnd: () => parkTranspaleta(w) });
     legs.push({ label, points: target ? [{ nav: true, ...target }] : [], wait: hu ? 1.2 : 0 });
     return legs;
   }
@@ -769,9 +872,35 @@ export function createSqlSource(env) {
       .catch(() => {});
   }
 
+  /** Pedido que se prepara en su playa (ver parsePreparacionStep): el operario va a pie junto al contenedor. */
+  const preparando = new Map(); // usuario -> playa donde ya esta preparando
+  function handlePreparacion({ usuario, estado, hu: code }) {
+    const { hu, ubic } = stockUbicacionOf(code);
+    // Cierre de un pedido de una mesa MC. Si el stock ya lo tiene en su agencia, la persona de la mesa lo lleva ya; si
+    // sigue en la mesa, aun no se sabe a que agencia va: sale cuando el stock lo mueva (ver detectarExpedicion).
+    const origen = classifyZona(ubic);
+    const mesa = origen?.type === 'mesa' ? origen.mesa : huMesa.get(hu ?? code);
+    if (estado === 'CERRAR' && mesa) {
+      if (origen?.type === 'playa' && EXPEDICIONES.includes(ubic)) terminarExpedicion(mesa, hu, ubic, huAlbaran.get(hu) ?? '');
+      else huMesa.set(hu ?? code, mesa);
+      return;
+    }
+    const playaId = /^[SE](\d{3}[AB]?)/.exec(ubic)?.[1];
+    if (!hu || !playaById.has(playaId)) return; // contenedor que no esta en una playa dibujada
+    const slot = transpaletaSlotByUsuario.get(usuario);
+    if (preparando.get(usuario) === playaId && slot !== undefined && slotOnFoot[slot]) return; // ya esta ahi
+    preparando.set(usuario, playaId);
+    console.log(`[lux] ${usuario} prepara pedido en la playa ${playaId} (${hu})`);
+    enqueueRecepcion(usuario, { tipo: 'preparacion', albaran: huAlbaran.get(hu) ?? '', hu, notBefore: 0 });
+  }
+
   /** Paso de recepcion del log de LUX (ver parseRecepcionStep). */
   function handleRecepcion(s) {
     if (!s.usuario) return;
+    if (s.kind === 'preparacion') {
+      handlePreparacion(s);
+      return;
+    }
     if (s.hu && s.kind !== 'inicio') lookupAlbaranReal(s.usuario, s.hu);
     const st = recepcionByUser.get(s.usuario);
     const slot = transpaletaSlotByUsuario.get(s.usuario);
@@ -957,10 +1086,35 @@ export function createSqlSource(env) {
     for (const a of [{ type: 'pickCab', aisle: d.aisle, side: 'left', ...base }, go(d, `Reubicando a ${d.ubic}`), drop(d), { type: 'goMouth', aisle: d.aisle, label: 'Volviendo a la entrada del pasillo', ...base }]) pushTrilateralAction(a, false);
   }
 
-  /** Cabecera de SALIDA (segunda letra de la pareja de caras) de la calle de una ubicacion de rack "602X...". */
+  /** La trilateral coge el palet en la cabecera de entrada de su calle y lo sube al hueco `dl`. */
+  function subirDesdeCabecera(usuario, dl, hu, claim = true) {
+    const base = { usuario, hu };
+    pushTrilateralAction({ type: 'pickCab', aisle: dl.aisle, side: 'left', ...base }, claim);
+    pushTrilateralAction({ type: 'goBay', aisle: dl.aisle, bay: dl.bay, level: dl.level, ubic: dl.ubic, label: `Reubicando a ${dl.ubic}`, ...base }, claim);
+    pushTrilateralAction({ type: 'dropRack', aisle: dl.aisle, side: dl.side, bay: dl.bay, level: dl.level, ubic: dl.ubic, ...base }, claim);
+    pushTrilateralAction({ type: 'goMouth', aisle: dl.aisle, label: 'Volviendo a la entrada del pasillo', ...base }, claim);
+  }
+
+  /**
+   * Abastecer desde una playa: el operario lleva el palet en transpaleta hasta la cabecera de entrada de la calle de
+   * destino y, cuando lo deja, la trilateral lo sube al hueco (una transpaleta no llega a la estanteria).
+   */
+  function abastecerDesdePlaya(usuario, o, dl, hu, ruta) {
+    console.log(`[lux] abastecer [${usuario}] (transpaleta + trilateral): ${ruta} (${hu})`);
+    liveHandledHu.add(hu);
+    const from = endpointFor(o, true, hu);
+    const to = endpointFor({ type: 'cab', aisle: dl.aisle, side: 'left', slot: 0 }, false, hu);
+    const onDropped = () => {
+      to.done?.();
+      subirDesdeCabecera(usuario, dl, hu, false);
+    };
+    enqueueTranspaleta(usuario, { fromPoint: from.point, toPoint: to.point, onPicked: from.done, onDropped, label: dl.ubic, usuario, hu });
+  }
+
+  /** Cabecera de SALIDA (segunda letra de la pareja de caras) de la calle de una ubicacion de rack "602X..." o "603X...". */
   function exitCabeceraOf(rackCode) {
     const idx = rackCode.charCodeAt(3) - 65;
-    return `CAB2${String.fromCharCode(65 + idx - (idx % 2) + 1)}1`;
+    return `CAB${rackCode[2]}${String.fromCharCode(65 + idx - (idx % 2) + 1)}1`; // 602 -> CAB2, 603 -> CAB3
   }
 
   /** Ubicacion actual en el stock de un HU/contenedor escaneado (con o sin el prefijo GS1 "00" del SSCC). */
@@ -980,17 +1134,20 @@ export function createSqlSource(env) {
     const { hu, ubic } = stockUbicacionOf(code);
     let origen = ubic;
     if (origen && origen === destino) origen = (hu && huMovedFrom.get(hu)?.from) ?? '';
+    if (mov.origen) origen = mov.origen; // segundo traslado del mismo contenedor: se sabe donde se habia dejado
+    const mesaDestino = classifyZona(destino);
+    if (mesaDestino?.type === 'mesa' && mov.nuevo) huMesa.set(mov.nuevo, mesaDestino.mesa); // el contenedor consolidado queda en esa mesa
     const id = mov.identificador ?? `${mov.tipo}-${code}`;
 
     if (mov.tipo === 'consolidar') {
       // Una transpaleta no saca de la estanteria: si sigue en un hueco de rack, la trilateral lo acaba de bajar.
-      if (/^602[A-Z]/.test(origen)) origen = exitCabeceraOf(origen);
+      if (/^60[23][A-Z]/.test(origen)) origen = exitCabeceraOf(origen);
       const pedido = `pedido ${mov.pedido ?? ''}${mov.propietario ? ` (${mov.propietario})` : ''}`.replace(/\s+/g, ' ').trim();
       handleResolvedMove({ identificador: id, usuario: mov.usuario, hu, origen, destino, qty: 0, referencia: pedido, propietario: mov.propietario, codigo: null });
       return;
     }
 
-    // reubicacion
+    // reubicacion y abastecer: la animacion depende de donde a donde va
     const o = classifyLiveLoc(origen);
     const d = classifyLiveLoc(destino);
     const rackLoc = (loc, code2) => (loc?.type === 'rack' ? { ...loc, ubic: code2 } : null);
@@ -999,15 +1156,14 @@ export function createSqlSource(env) {
       reubicarEnRack(mov.usuario, rackLoc(o, origen), rackLoc(d, destino), hu);
       return;
     }
+    if (mov.tipo === 'abastecer' && o?.type === 'playa' && d?.type === 'rack') {
+      abastecerDesdePlaya(mov.usuario, o, rackLoc(d, destino), hu, `${origen} -> ${destino}`);
+      return;
+    }
     if (d?.type === 'rack' && o?.type !== 'cab') {
       // Viene de fuera de la estanteria (o no se sabe de donde): la trilateral lo sube desde su cabecera de entrada.
       console.log(`[lux] reubicacion [${mov.usuario}]: ${origen || '?'} -> ${destino} (${hu ?? code})`);
-      const dl = rackLoc(d, destino);
-      const base = { usuario: mov.usuario, hu };
-      pushTrilateralAction({ type: 'pickCab', aisle: dl.aisle, side: 'left', ...base });
-      pushTrilateralAction({ type: 'goBay', aisle: dl.aisle, bay: dl.bay, level: dl.level, ubic: dl.ubic, label: `Reubicando a ${dl.ubic}`, ...base });
-      pushTrilateralAction({ type: 'dropRack', aisle: dl.aisle, side: dl.side, bay: dl.bay, level: dl.level, ubic: dl.ubic, ...base });
-      pushTrilateralAction({ type: 'goMouth', aisle: dl.aisle, label: 'Volviendo a la entrada del pasillo', ...base });
+      subirDesdeCabecera(mov.usuario, rackLoc(d, destino), hu);
       return;
     }
     handleResolvedMove({ identificador: id, usuario: mov.usuario, hu, origen, destino, qty: 0, referencia: hu ?? code, propietario: null, codigo: null });
@@ -1035,7 +1191,7 @@ export function createSqlSource(env) {
   }
 
   // --- camiones reales (Planificador: llegada/salida de muelle y carga/descarga de bultos) ---
-  // Solo muelles M5-M14 (front.docks ya es exactamente ese rango: ver DOCK_FIRST_NUM/DOCK_COUNT en world.js).
+  // Muelles M4-M22 (ver plantLayout.js).
   const dockByMuelle = new Map(front.docks.map((d) => [d.num, d]));
   const realTrucks = new Map(); // idplanigrid -> camion (puede no tener muelle todavia: esta en el patio)
   const truckStalls = front.stalls.map((s) => ({ ...s, truck: null }));
@@ -1043,13 +1199,15 @@ export function createSqlSource(env) {
   const playaFromCode = (code) => playaById.get(String(code ?? '').replace(/^[SE]/i, '').split('.')[0]);
   const TRUCK_CAPACITY = 33; // remolque lleno: 11 filas x 3 (igual que el resto de fuentes)
 
+  const truckZ = (dock) => TRUCK_Z + dock.z - DOCK_WALL_Z;
+
   function approachPathReal(x0, z0, dock) {
     const dir = dock.x >= front.roads.entryX ? 1 : -1;
     const forward = chamfer(
       [{ x: x0, z: z0 }, { x: front.roads.entryX, z: LANE_Z }, { x: dock.x + dir * 6, z: LANE_Z }, { x: dock.x + dir * 3.6, z: -44 }, { x: dock.x, z: TURN_Z }],
       3.5,
     ).slice(1);
-    return [...forward, { x: dock.x, z: TRUCK_Z, rev: true }];
+    return [...forward, { x: dock.x, z: truckZ(dock), rev: true }];
   }
   const leavePathReal = (t) => chamfer([{ x: t.x, z: t.z }, { x: t.x, z: LANE_Z }, { x: front.roads.exitX, z: LANE_Z }, { x: front.roads.exitX, z: SPAWN_Z }], 4).slice(1);
   const toStallPath = (t, stall) => chamfer([{ x: t.x, z: t.z }, { x: front.roads.entryX, z: YARD_Z }, { x: stall.x, z: YARD_Z }, { x: stall.x, z: STALL_Z }], 3.5).slice(1);
@@ -1078,7 +1236,7 @@ export function createSqlSource(env) {
       dock: dock.id,
       stall: null,
       x: dock.x,
-      z: TRUCK_Z,
+      z: truckZ(dock),
       heading: Math.PI,
       state: 'docked',
       capacity: TRUCK_CAPACITY,
@@ -1169,7 +1327,7 @@ export function createSqlSource(env) {
             const dock = front.docks.find((d) => d.id === t.dock);
             if (dock) {
               t.x = dock.x;
-              t.z = TRUCK_Z;
+              t.z = truckZ(dock);
               t.heading = Math.PI;
             }
           }
@@ -1292,8 +1450,11 @@ export function createSqlSource(env) {
       console.log(`[plan] operario M${muelle}: ${applied.toTruck ? 'carga' : 'descarga'} bulto de REAL-${job.idplanigrid}, hueco ${applied.slot} (playa ${job.playa.id})`);
       // Playa de entrada (camion de descarga) por el lado de las estanterias; de salida (carga) por el del muelle.
       const playaEnd = playaEndpoint(job.playa, truck.kind === 'descarga' ? 'rec' : 'des', applied.toTruck, null);
-      const truckPt = truckSlotXZ(dock.x, applied.slot);
+      const slotPt = truckSlotXZ(dock.x, applied.slot);
+      const truckPt = { x: slotPt.x, z: slotPt.z + dock.z - DOCK_WALL_Z };
       const [fromPt, toPt] = applied.toTruck ? [playaEnd.point, truckPt] : [truckPt, playaEnd.point];
+      // Carga lateral (M3): al camion se entra por su costado, desde dentro de la nave, no por la puerta trasera.
+      const route = (pt) => (dock.lateral && pt === truckPt ? [{ nav: true, x: dock.x - 3.5, z: pt.z }, pt] : [{ nav: true, ...pt }]);
       w.hasWorked = true;
       return [
         {
@@ -1301,7 +1462,7 @@ export function createSqlSource(env) {
           kind: 'pick',
           standoff: 1.45,
           backoff: 2.4,
-          points: [{ nav: true, ...fromPt }],
+          points: route(fromPt),
           wait: WORK,
           onEnd: () => {
             w.carrying = true;
@@ -1313,7 +1474,7 @@ export function createSqlSource(env) {
           kind: 'drop',
           standoff: 1.45,
           backoff: 2.4,
-          points: [{ nav: true, ...toPt }],
+          points: route(toPt),
           wait: WORK,
           onEnd: () => {
             w.carrying = false;
@@ -1348,7 +1509,11 @@ export function createSqlSource(env) {
     ...Array.from({ length: TRANSPALETA_POOL }, (_, i) =>
       mkWorker(`LIVE-P${i + 1}`, 'Transpaleta (movimiento real)', 'liveMove', front.externalDoor.x, front.externalDoor.z, 3.4, makeTranspaletaTask(i)),
     ),
-    ...front.docks.map((d) => mkWorker(`LOADER-${d.id}`, `Carga/descarga ${d.id}`, 'liveMove', d.x, d.z, 3.4, makeLoaderTask(d.num))),
+    ...front.docks.map((d) => mkWorker(`LOADER-${d.id}`, `Carga/descarga ${d.id}`, 'liveMove', d.lateral ? d.x - 3.5 : d.x, d.lateral ? d.z - 7 : d.z, 3.4, makeLoaderTask(d.num))),
+    ...Array.from({ length: 8 }, (_, i) => {
+      const { casa, mirando } = puestoMesa(i + 1);
+      return { ...mkWorker(`MESA-${i + 1}`, `Mesa MC ${i + 1}`, 'packer', casa.x, casa.z, 1.6, makeMesaTask(i + 1)), heading: mirando };
+    }),
   ];
 
   const hasLuxConfig = env.LUX_BASE_URL && env.LUX_USERNAME && env.LUX_PASSWORD && env.LUX_MOBILE_LOG_PATH && env.LUX_WAREHOUSE;
@@ -1425,7 +1590,10 @@ export function createSqlSource(env) {
       animTimer = setInterval(() => {
         // Para no atravesarse solo cuentan los NPC que se ven (los ocultos siguen en su sitio, pero no "estan").
         const visible = liveWorkers.filter(isVisibleWorker);
-        liveWorkers.forEach((w) => stepWorker(w, ANIM_STEP_S, visible));
+        // Las personas de las mesas no ceden el paso ni lo cierran: quietas en su puesto, a menos de 1,3 m del recorrido
+        // de la vecina, la dejaban parada para siempre (ver blockedByOther en taskEngine).
+        const estorban = visible.filter((w) => w.role !== 'packer');
+        liveWorkers.forEach((w) => stepWorker(w, ANIM_STEP_S, w.role === 'packer' ? [] : estorban));
         stepRealTrucks(ANIM_STEP_S);
       }, ANIM_STEP_S * 1000);
     },
@@ -1438,7 +1606,7 @@ export function createSqlSource(env) {
         .filter(isVisibleWorker)
         .map((w) => ({
           id: w.id,
-          name: w.onFoot ? 'Recepción (a pie)' : w.name,
+          name: w.onFoot ? (w.idleAction?.startsWith('Preparando') ? 'Preparación (a pie)' : 'Recepción (a pie)') : w.name,
           role: w.role,
           x: Math.round(w.x * 100) / 100,
           z: Math.round(w.z * 100) / 100,
@@ -1460,7 +1628,7 @@ export function createSqlSource(env) {
               x: Math.round(w.parked.x * 100) / 100,
               z: Math.round(w.parked.z * 100) / 100,
               heading: Math.round(w.parked.heading * 100) / 100,
-              action: `Aparcada${w.liveUser ? ` (${w.liveUser} recepcionando)` : ''}`,
+              action: `Aparcada${w.liveUser ? ` (${w.liveUser} a pie)` : ''}`,
               carrying: false,
               fork: 0.02,
               lateral: 0,

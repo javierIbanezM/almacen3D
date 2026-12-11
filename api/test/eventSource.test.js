@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createEventSource } from '../src/models/sources/eventSource.js';
+import { aisleX } from '../src/models/world.js';
 
 function tmpFile(name) {
   return path.join(os.tmpdir(), `almacen3d-${name}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
@@ -75,7 +76,7 @@ test('reordenacion dentro del mismo pasillo: solo la trilateral de ESE pasillo s
     for (const w of src.getEntities().workers) {
       if (w.role !== 'trilateral') continue;
       const aisleOfWorker = Number(w.id.split('-')[1]) - 1;
-      assert.ok(Math.abs(w.x - aisleOfWorker * 4.5) < 0.01, `${w.name} salio de su pasillo`);
+      assert.ok(Math.abs(w.x - aisleX(aisleOfWorker)) < 0.01, `${w.name} salio de su pasillo`);
     }
     if (byId(src, target.id).status === 'occupied' && byId(src, source.id).status === 'free') break;
   }

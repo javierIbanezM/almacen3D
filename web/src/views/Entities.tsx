@@ -2,7 +2,7 @@ import { memo, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { Tag } from './Tag'
 import * as THREE from 'three'
-import { RACK_Z0, SIDE_OFF, aisleX, bayZ } from '../models/geometry'
+import { RACK_Z0, SIDE_OFF, aisleBays, aisleX, bayZ } from '../models/geometry'
 import type { Dock, Layout, PalletItem, Pillar, Playa, Truck } from '../models/types'
 import { PalletLoad } from './Vehicles'
 
@@ -10,7 +10,7 @@ const YELLOW = '#eab308'
 
 const WALL_H = 3.2
 export const BUF_SLOTS = 6
-export const BUF_PITCH = 1.3
+export const BUF_PITCH = 0.85
 
 /**
  * Que operacion hay ahora en cada muelle ("M5:descarga|M9:carga"), solo con camiones ya atracados. Va como texto
@@ -34,7 +34,9 @@ function FrontView({ layout, pallets, dockOps }: { layout: Layout; pallets: Pall
   if (docks.length === 0) return null
   const x0 = layout.building?.x0 ?? Math.min(...docks.map((d) => d.x)) - 5
   const x1 = layout.building?.x1 ?? Math.max(...docks.map((d) => d.x)) + 5
-  const wallZ = docks[0].z
+  // Fachada de muelles: una sola pared en la distribucion generica; en la real, un tramo por bloque (el 1 sobresale
+  // y el 3 no tiene muelles: sus muros vienen en layout.walls).
+  const fronts = layout.floors?.slice(0, 2) ?? [{ x0, x1, z0: docks[0].z }]
   const byPlaya = useMemo(() => {
     const m = new Map<string, PalletItem[]>()
     for (const p of pallets) {
@@ -46,10 +48,12 @@ function FrontView({ layout, pallets, dockOps }: { layout: Layout; pallets: Pall
   }, [pallets])
   return (
     <>
-      <mesh position={[(x0 + x1) / 2, WALL_H / 2, wallZ + 0.2]}>
-        <boxGeometry args={[x1 - x0, WALL_H, 0.4]} />
-        <meshStandardMaterial color="#1e293b" />
-      </mesh>
+      {fronts.map((f, i) => (
+        <mesh key={i} position={[(f.x0 + f.x1) / 2, WALL_H / 2, f.z0 + 0.2]}>
+          <boxGeometry args={[f.x1 - f.x0, WALL_H, 0.4]} />
+          <meshStandardMaterial color="#1e293b" />
+        </mesh>
+      ))}
       {docks.map((d) => (
         <DockDoor key={d.id} dock={d} operation={dockedKind.get(d.id) ?? null} />
       ))}
@@ -89,6 +93,22 @@ const DOCK_TAG_COLOR = { descarga: '#9333ea', carga: '#16a34a', libre: '#2563eb'
 /** Cartel del muelle: solo su numero; morado si hay un camion descargando, verde si cargando, azul si esta libre. */
 function DockDoor({ dock, operation }: { dock: Dock; operation: Truck['kind'] | null }) {
   const color = DOCK_TAG_COLOR[operation ?? 'libre']
+  // Carga lateral: sin puerta; solo la franja del carril y su rotulo.
+  if (dock.lateral) {
+    return (
+      <group position={[dock.x, 0, dock.z - 7.4]}>
+        <mesh rotation-x={-Math.PI / 2} position={[0, 0.02, 0]}>
+          <planeGeometry args={[3.6, 15]} />
+          <meshBasicMaterial color="#eab308" transparent opacity={0.14} />
+        </mesh>
+        <Tag position={[0, 4.2, 0]}>
+          <div className="tag dock" style={{ background: color, borderColor: color, color: '#fff' }}>
+            {dock.num} · lateral
+          </div>
+        </Tag>
+      </group>
+    )
+  }
   return (
     <group position={[dock.x, 0, dock.z - 0.05]}>
       <mesh position={[0, 1.4, 0]}>
@@ -145,7 +165,7 @@ function PlayaFloor({ playa, received }: { playa: Playa; received?: PalletItem[]
         )
       })}
       <Tag position={[0, 0.2, playa.d / 2 + 0.7]}>
-        <div className="tag" style={{ borderColor: color }}>{playa.name} · 33 palets</div>
+        <div className="tag" style={{ borderColor: color }}>{playa.name} · {playa.cols * playa.rows} palets</div>
       </Tag>
     </group>
   )
@@ -157,21 +177,21 @@ function PlayaFloor({ playa, received }: { playa: Playa; received?: PalletItem[]
  */
 function AisleZonesView({ layout }: { layout: Layout }) {
   const { aisles, bays, buffers } = layout
-  const lastZ = bayZ(bays - 1) + 0.45
-  const len = BUF_SLOTS * BUF_PITCH + 0.1
-  const zc = RACK_Z0 - 0.6 - len / 2
+    const lastZ = (a: number) => bayZ(aisleBays(a, aisles, bays) - 1) + 0.45
   return (
     <>
       {Array.from({ length: aisles }, (_, a) => (
-        <mesh key={`l${a}`} rotation-x={-Math.PI / 2} position={[aisleX(a), 0.025, (RACK_Z0 - 0.45 + lastZ) / 2]}>
-          <planeGeometry args={[1.9, lastZ - (RACK_Z0 - 0.45)]} />
+        <mesh key={`l${a}`} rotation-x={-Math.PI / 2} position={[aisleX(a), 0.025, (RACK_Z0 - 0.45 + lastZ(a)) / 2]}>
+          <planeGeometry args={[1.9, lastZ(a) - (RACK_Z0 - 0.45)]} />
           <meshBasicMaterial color="#f97316" transparent opacity={0.13} />
         </mesh>
       ))}
       {buffers.map((b) => {
         const c = b.side === 'right' ? '#ef4444' : '#22c55e'
+        const slots = b.slots ?? BUF_SLOTS
+        const len = slots * BUF_PITCH + 0.1
         return (
-          <group key={b.id} position={[b.x, 0.03, zc]}>
+          <group key={b.id} position={[b.x, 0.03, RACK_Z0 - 1.2 - len / 2]}>
             <mesh rotation-x={-Math.PI / 2}>
               <planeGeometry args={[1.2, len]} />
               <meshBasicMaterial color={c} transparent opacity={0.2} />
@@ -180,7 +200,7 @@ function AisleZonesView({ layout }: { layout: Layout }) {
               <edgesGeometry args={[new THREE.PlaneGeometry(1.2, len)]} />
               <lineBasicMaterial color={c} />
             </lineSegments>
-            {Array.from({ length: BUF_SLOTS - 1 }, (_, i) => (
+            {Array.from({ length: slots - 1 }, (_, i) => (
               <mesh key={i} rotation-x={-Math.PI / 2} position={[0, 0.005, -len / 2 + (i + 1) * BUF_PITCH + 0.05]}>
                 <planeGeometry args={[1.2, 0.02]} />
                 <meshBasicMaterial color={c} transparent opacity={0.7} />

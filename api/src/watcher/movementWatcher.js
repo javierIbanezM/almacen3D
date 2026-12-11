@@ -107,7 +107,7 @@ export function parseRecepcionStep(line, warehouse) {
   };
 }
 
-const OTRO_PROC = { p_wm_expprepararconsolidarlistado: 'pedido', p_wm_exptraerconsolidar: 'consolidar', p_wm_reubicacion: 'reubicacion' };
+const OTRO_PROC = { p_wm_expprepararconsolidarlistado: 'pedido', p_wm_exptraerconsolidar: 'consolidar', p_wm_reubicacion: 'reubicacion', p_wm_trilateralabastecer: 'abastecer' };
 
 /** Un paso de preparar pedido (consolidar) o de reubicacion del almacen vigilado, o null. */
 export function parseOtroStep(line, warehouse) {
@@ -139,6 +139,8 @@ export function parseOtroStep(line, warehouse) {
  *
  * Emite { tipo: 'consolidar', usuario, contenedor, destino, pedido, propietario } o
  * { tipo: 'reubicacion', usuario, hu, destino }; el ORIGEN lo pone quien lo recibe con su stock en memoria.
+ * Abastecer (p_wm_trilateralAbastecer) sigue la misma secuencia (HU -> UBICACION -> [CANTIDAD] -> MOVIMIENTO, con
+ * @valor vacio) y sale como { tipo: 'abastecer', ... }.
  */
 export function createOtroTracker({ onMove, staleMs = 15 * 60_000 }) {
   const byTerminal = new Map();
@@ -154,26 +156,48 @@ export function createOtroTracker({ onMove, staleMs = 15 * 60_000 }) {
     }
     if (s.proc === 'consolidar') {
       if (s.estado === 'CONTENEDOR' && s.valor) t.contenedor = s.valor;
+      else if (s.estado === 'CONTENEDOR_DESTINO' && s.valor) t.nuevo = s.valor;
       else if (s.estado === 'UBICACION_DESTINO' && s.valor) t.destino = s.valor;
       else if (s.estado === 'MOVIMIENTO') {
+        const datos = { tipo: 'consolidar', usuario: s.usuario, pedido: t.pedido ?? null, propietario: t.propietario ?? null, identificador: s.identificador };
         if (t.contenedor && t.destino) {
-          onMove({ tipo: 'consolidar', usuario: s.usuario, contenedor: t.contenedor, destino: t.destino, pedido: t.pedido ?? null, propietario: t.propietario ?? null, identificador: s.identificador });
+          onMove({ ...datos, contenedor: t.contenedor, destino: t.destino, ...(t.nuevo && t.nuevo !== t.contenedor ? { nuevo: t.nuevo } : {}) });
+          t.previo = { contenedor: t.nuevo ?? t.contenedor, destino: t.destino };
+          t.nuevo = null;
+        } else if (!t.contenedor && t.destino && t.previo && t.destino !== t.previo.destino) {
+          // Segundo traslado sin volver a escanear: se mueve el contenedor consolidado de donde se dejo (mesa -> colmena...).
+          onMove({ ...datos, contenedor: t.previo.contenedor, origen: t.previo.destino, destino: t.destino });
+          t.previo = { ...t.previo, destino: t.destino };
         }
         t.contenedor = null;
         t.destino = null;
       }
       return;
     }
-    // reubicacion
+    // reubicacion y abastecer
     if (s.estado === 'HU' && s.valor) t.hu = s.valor;
     else if (s.estado === 'UBICACION' && s.valor) t.destino = s.valor;
     else if (s.estado === 'MOVIMIENTO') {
       const destino = s.valor || t.destino;
-      if (t.hu && destino) onMove({ tipo: 'reubicacion', usuario: s.usuario, hu: t.hu, destino, identificador: s.identificador });
+      if (t.hu && destino) onMove({ tipo: s.proc, usuario: s.usuario, hu: t.hu, destino, identificador: s.identificador });
       t.hu = null;
       t.destino = null;
     }
   };
+}
+
+/**
+ * Preparacion de un pedido en su playa (p_wm_expSinConsolidar: escanear contenedor, separar unidades a otro, unirlos y
+ * cerrar). No mueve palets entre ubicaciones: el operario trabaja a pie junto al palet. @returns paso con el
+ * contenedor escaneado, o null.
+ */
+export function parsePreparacionStep(line, warehouse) {
+  const m = /exec p_wm_expsinconsolidar @estado='(CONTENEDOR|SEPARAR_DESTINO|UNIR_CONTENEDOR_DESTINO|CERRAR)'/i.exec(line);
+  if (!m) return null;
+  if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
+  const hu = (extractParam(line, 'valor') ?? '').trim().toUpperCase();
+  const usuario = extractParam(line, 'usuario') ?? null;
+  return hu && usuario ? { kind: 'preparacion', estado: m[1].toUpperCase(), hu, usuario } : null;
 }
 
 const TRAEDOR_PROC = { p_wm_traedor: 'menu', p_wm_traedortraer: 'traer' };
@@ -296,6 +320,8 @@ export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTra
       if (tStep && !resolvedIds.has(tStep.identificador) && traedorStep(tStep)) markResolved(tStep.identificador);
       const rStep = !step && !tStep && parseRecepcionStep(line, warehouse);
       if (rStep) onRecepcion?.(rStep);
+      const pStep = parsePreparacionStep(line, warehouse);
+      if (pStep) onRecepcion?.(pStep);
       const oStep = !step && !tStep && !rStep && parseOtroStep(line, warehouse);
       if (oStep) {
         otroStep(oStep);
