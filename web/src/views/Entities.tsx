@@ -1,10 +1,10 @@
-import { memo, useMemo, useRef } from 'react'
-import { useFrame } from '@react-three/fiber'
+import { memo, useMemo } from 'react'
 import { Tag } from './Tag'
 import * as THREE from 'three'
 import { RACK_Z0, SIDE_OFF, aisleBays, aisleX, bayZ } from '../models/geometry'
 import type { Dock, Layout, PalletItem, Pillar, Playa, Truck } from '../models/types'
-import { PalletLoad } from './Vehicles'
+import { FloorFills, FloorOutlines, PalletInstances } from './Instanced'
+import type { FloorRect } from './Instanced'
 
 const YELLOW = '#eab308'
 
@@ -57,9 +57,7 @@ function FrontView({ layout, pallets, dockOps }: { layout: Layout; pallets: Pall
       {docks.map((d) => (
         <DockDoor key={d.id} dock={d} operation={dockedKind.get(d.id) ?? null} />
       ))}
-      {playas.map((p) => (
-        <PlayaFloor key={p.id} playa={p} received={byPlaya.get(p.id)} />
-      ))}
+      <PlayaFloors playas={playas} received={byPlaya} />
       {(pillars ?? []).map((p) => (
         <DockPillar key={p.id} pillar={p} />
       ))}
@@ -101,7 +99,7 @@ function DockDoor({ dock, operation }: { dock: Dock; operation: Truck['kind'] | 
           <planeGeometry args={[3.6, 15]} />
           <meshBasicMaterial color="#eab308" transparent opacity={0.14} />
         </mesh>
-        <Tag position={[0, 4.2, 0]}>
+        <Tag position={[0, 4.2, 0]} far={Infinity}>
           <div className="tag dock" style={{ background: color, borderColor: color, color: '#fff' }}>
             {dock.num} · lateral
           </div>
@@ -119,7 +117,7 @@ function DockDoor({ dock, operation }: { dock: Dock; operation: Truck['kind'] | 
         <boxGeometry args={[3.3, 0.5, 0.1]} />
         <meshStandardMaterial color="#f59e0b" />
       </mesh>
-      <Tag position={[0, 3.8, 0]}>
+      <Tag position={[0, 3.8, 0]} far={Infinity}>
         <div className="tag dock" style={{ background: color, borderColor: color, color: '#fff' }}>
           {dock.num}
         </div>
@@ -128,46 +126,44 @@ function DockDoor({ dock, operation }: { dock: Dock; operation: Truck['kind'] | 
   )
 }
 
+const playaColor = (p: Playa) => (p.kind === 'recepcion' ? '#2563eb' : '#16a34a')
+
 /**
- * Playa delimitada de 33 huecos (11 x 3), con cada hueco marcado en el suelo. En una playa de recepcion, el
- * hueco de un palet ya "dado de alta" se pinta de amarillo: asi el operario que lleva a la entrada del pasillo
- * sabe que ese palet ya esta listo para recoger.
+ * Playas delimitadas, con cada hueco marcado en el suelo (todas en bloque). En una playa de recepcion, el hueco de un
+ * palet ya "dado de alta" se pinta de amarillo: asi el operario que lleva a la entrada del pasillo sabe que ese palet
+ * ya esta listo para recoger.
  */
-function PlayaFloor({ playa, received }: { playa: Playa; received?: PalletItem[] }) {
-  const color = playa.kind === 'recepcion' ? '#2563eb' : '#16a34a'
-  const receivedSlots = useMemo(() => new Set((received ?? []).map((p) => p.slot)), [received])
+function PlayaFloors({ playas, received }: { playas: Playa[]; received: Map<string, PalletItem[]> }) {
+  const { fills, borders } = useMemo(() => {
+    const rects: FloorRect[] = playas.map((p) => ({ x: p.x + p.w / 2, y: 0.02, z: p.z + p.d / 2, w: p.w, d: p.d, color: playaColor(p) }))
+    return { fills: rects, borders: rects.map((r) => ({ ...r, y: 0.022 })) }
+  }, [playas])
   const slots = useMemo(() => {
-    const out: { x: number; z: number }[] = []
-    const cw = playa.w / playa.cols
-    const ch = playa.d / playa.rows
-    for (let r = 0; r < playa.rows; r++) for (let c = 0; c < playa.cols; c++) out.push({ x: (c + 0.5) * cw - playa.w / 2, z: (r + 0.5) * ch - playa.d / 2 })
+    const out: FloorRect[] = []
+    for (const p of playas) {
+      const cw = p.w / p.cols
+      const ch = p.d / p.rows
+      const recibidos = new Set((received.get(p.id) ?? []).map((x) => x.slot))
+      for (let r = 0; r < p.rows; r++) {
+        for (let c = 0; c < p.cols; c++) {
+          const yellow = recibidos.has(r * p.cols + c)
+          out.push({ x: p.x + (c + 0.5) * cw, y: yellow ? 0.026 : 0.025, z: p.z + (r + 0.5) * ch, w: cw * 0.88, d: Math.min(ch * 0.9, 1.25), color: yellow ? YELLOW : playaColor(p) })
+        }
+      }
+    }
     return out
-  }, [playa])
-  const cw = playa.w / playa.cols
-  const ch = playa.d / playa.rows
+  }, [playas, received])
   return (
-    <group position={[playa.x + playa.w / 2, 0.02, playa.z + playa.d / 2]}>
-      <mesh rotation-x={-Math.PI / 2}>
-        <planeGeometry args={[playa.w, playa.d]} />
-        <meshBasicMaterial color={color} transparent opacity={0.14} />
-      </mesh>
-      <lineSegments rotation-x={-Math.PI / 2}>
-        <edgesGeometry args={[new THREE.PlaneGeometry(playa.w, playa.d)]} />
-        <lineBasicMaterial color={color} />
-      </lineSegments>
-      {slots.map((s, i) => {
-        const isReceived = receivedSlots.has(i)
-        return (
-          <lineSegments key={i} position={[s.x, isReceived ? 0.006 : 0.005, s.z]} rotation-x={-Math.PI / 2}>
-            <edgesGeometry args={[new THREE.PlaneGeometry(cw * 0.88, Math.min(ch * 0.9, 1.25))]} />
-            <lineBasicMaterial color={isReceived ? YELLOW : color} transparent opacity={isReceived ? 0.9 : 0.55} />
-          </lineSegments>
-        )
-      })}
-      <Tag position={[0, 0.2, playa.d / 2 + 0.7]}>
-        <div className="tag" style={{ borderColor: color }}>{playa.name} · {playa.cols * playa.rows} palets</div>
-      </Tag>
-    </group>
+    <>
+      <FloorFills rects={fills} opacity={0.14} />
+      <FloorOutlines rects={borders} />
+      <FloorOutlines rects={slots} opacity={0.65} />
+      {playas.map((p) => (
+        <Tag key={p.id} position={[p.x + p.w / 2, 0.22, p.z + p.d + 0.7]}>
+          <div className="tag" style={{ borderColor: playaColor(p) }}>{p.name} · {p.cols * p.rows} palets</div>
+        </Tag>
+      ))}
+    </>
   )
 }
 
@@ -177,38 +173,27 @@ function PlayaFloor({ playa, received }: { playa: Playa; received?: PalletItem[]
  */
 function AisleZonesView({ layout }: { layout: Layout }) {
   const { aisles, bays, buffers } = layout
+  const { lanes, zones, outlines, marks } = useMemo(() => {
     const lastZ = (a: number) => bayZ(aisleBays(a, aisles, bays) - 1) + 0.45
+    const lanes: FloorRect[] = Array.from({ length: aisles }, (_, a) => ({ x: aisleX(a), y: 0.025, z: (RACK_Z0 - 0.45 + lastZ(a)) / 2, w: 1.9, d: lastZ(a) - (RACK_Z0 - 0.45), color: '#f97316' }))
+    const zones: FloorRect[] = []
+    const marks: FloorRect[] = []
+    for (const b of buffers) {
+      const color = b.side === 'right' ? '#ef4444' : '#22c55e'
+      const slots = b.slots ?? BUF_SLOTS
+      const len = slots * BUF_PITCH + 0.1
+      const zc = RACK_Z0 - 1.2 - len / 2
+      zones.push({ x: b.x, y: 0.03, z: zc, w: 1.2, d: len, color })
+      for (let i = 0; i < slots - 1; i++) marks.push({ x: b.x, y: 0.035, z: zc - len / 2 + (i + 1) * BUF_PITCH + 0.05, w: 1.2, d: 0.02, color })
+    }
+    return { lanes, zones, outlines: zones.map((r) => ({ ...r, y: 0.032 })), marks }
+  }, [aisles, bays, buffers])
   return (
     <>
-      {Array.from({ length: aisles }, (_, a) => (
-        <mesh key={`l${a}`} rotation-x={-Math.PI / 2} position={[aisleX(a), 0.025, (RACK_Z0 - 0.45 + lastZ(a)) / 2]}>
-          <planeGeometry args={[1.9, lastZ(a) - (RACK_Z0 - 0.45)]} />
-          <meshBasicMaterial color="#f97316" transparent opacity={0.13} />
-        </mesh>
-      ))}
-      {buffers.map((b) => {
-        const c = b.side === 'right' ? '#ef4444' : '#22c55e'
-        const slots = b.slots ?? BUF_SLOTS
-        const len = slots * BUF_PITCH + 0.1
-        return (
-          <group key={b.id} position={[b.x, 0.03, RACK_Z0 - 1.2 - len / 2]}>
-            <mesh rotation-x={-Math.PI / 2}>
-              <planeGeometry args={[1.2, len]} />
-              <meshBasicMaterial color={c} transparent opacity={0.2} />
-            </mesh>
-            <lineSegments rotation-x={-Math.PI / 2}>
-              <edgesGeometry args={[new THREE.PlaneGeometry(1.2, len)]} />
-              <lineBasicMaterial color={c} />
-            </lineSegments>
-            {Array.from({ length: slots - 1 }, (_, i) => (
-              <mesh key={i} rotation-x={-Math.PI / 2} position={[0, 0.005, -len / 2 + (i + 1) * BUF_PITCH + 0.05]}>
-                <planeGeometry args={[1.2, 0.02]} />
-                <meshBasicMaterial color={c} transparent opacity={0.7} />
-              </mesh>
-            ))}
-          </group>
-        )
-      })}
+      <FloorFills rects={lanes} opacity={0.13} />
+      <FloorFills rects={zones} opacity={0.2} />
+      <FloorOutlines rects={outlines} />
+      <FloorFills rects={marks} opacity={0.7} />
       <Tag position={[aisleX(0) - SIDE_OFF, 1.6, RACK_Z0 - 9.2]}>
         <div className="tag" style={{ borderColor: '#ef4444' }}>Salida pasillo (dcha.) · 6 palets</div>
       </Tag>
@@ -224,46 +209,16 @@ const PLAYA_PALLET_COLOR: Partial<Record<PalletItem['kind'], string>> = { des: '
 
 /** Altura de cada piso al apilar palets en una playa llena. */
 const PALLET_LEVEL_H = 1.0
+const CARTON = '#c9a36b'
 
-/** Un palet en playa o en una zona de pasillo. Si cambia de hueco (la cola avanza) se desliza hasta el nuevo. */
-function PalletModel({ pallet, onSelect }: { pallet: PalletItem; onSelect?: (p: PalletItem) => void }) {
-  const g = useRef<THREE.Group>(null)
-  const y = (pallet.level ?? 0) * PALLET_LEVEL_H
-  const start = useRef<[number, number, number]>([pallet.x, y, pallet.z]).current
-  useFrame((_, dt) => {
-    if (!g.current) return
-    const k = 1 - Math.exp(-dt * 5)
-    g.current.position.x += (pallet.x - g.current.position.x) * k
-    g.current.position.y += (y - g.current.position.y) * k
-    g.current.position.z += (pallet.z - g.current.position.z) * k
-  })
-  return (
-    <group
-      ref={g}
-      position={start}
-      onClick={
-        onSelect &&
-        ((e) => {
-          e.stopPropagation()
-          onSelect(pallet)
-        })
-      }
-    >
-      <PalletLoad seed={pallet.id} h={0.85} lite color={PLAYA_PALLET_COLOR[pallet.kind]} />
-    </group>
-  )
-}
-
+/** Palets de playas y zonas de pasillo, en bloque. Si uno cambia de hueco (la cola avanza) se desliza hasta el nuevo. */
 function PalletsView({ pallets, onSelect }: { pallets: PalletItem[]; onSelect?: (p: PalletItem) => void }) {
-  return (
-    <>
-      {pallets.map((p) => (
-        <PalletModel key={p.id} pallet={p} onSelect={onSelect} />
-      ))}
-    </>
+  const items = useMemo(
+    () => pallets.map((p) => ({ id: p.id, x: p.x, y: (p.level ?? 0) * PALLET_LEVEL_H, z: p.z, color: PLAYA_PALLET_COLOR[p.kind] ?? CARTON })),
+    [pallets],
   )
+  return <PalletInstances items={items} h={0.85} onPick={onSelect && ((i) => onSelect(pallets[i]))} />
 }
-
 
 // Memorizados: el evento rapido (cada 250 ms) solo cambia NPCs y camiones; esto solo se redibuja cuando cambian
 // sus propios datos (layout, palets del ultimo sondeo, que operacion hay en cada muelle).

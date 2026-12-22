@@ -24,6 +24,21 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
   useEffect(() => {
     let cancelled = false
     let source: EventSource | null = null
+    let lastData = Date.now()
+
+    // Si el API se reinicia, el proxy responde 500 y EventSource se cierra PARA SIEMPRE (no reintenta): la pantalla se
+    // quedaba congelada con los NPC a medio camino. Se vuelve a pedir el estado entero y a abrir el flujo.
+    const reconnect = () => {
+      source?.close()
+      source = null
+      setConnected(false)
+      clearTimeout(retryTimer)
+      retryTimer = setTimeout(() => void start(), 3000)
+    }
+    // Tambien si el flujo sigue "abierto" pero lleva un rato mudo (VPN o Wi-Fi cortadas).
+    const watchdog = setInterval(() => {
+      if (source && Date.now() - lastData > 15_000) reconnect()
+    }, 5000)
 
     async function start() {
       try {
@@ -37,7 +52,11 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
 
         source = new EventSource('/api/stream')
         source.onopen = () => setConnected(true)
-        source.onerror = () => setConnected(false)
+        source.onerror = () => {
+          setConnected(false)
+          if (source?.readyState === EventSource.CLOSED) reconnect()
+        }
+        lastData = Date.now()
         source.addEventListener('update', (ev) => {
           const upd: UpdateEvent = JSON.parse((ev as MessageEvent).data)
           setLastUpdateAt(Date.now())
@@ -59,6 +78,7 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
         // Ritmo rapido (cada 250 ms, no toca la base de datos): solo la posicion de los NPCs, para que el
         // movimiento se vea fluido aunque "update" (SQL Server) no pueda llegar mas de 1 vez por segundo.
         source.addEventListener('entities', (ev) => {
+          lastData = Date.now()
           const tick: EntitiesTickEvent = JSON.parse((ev as MessageEvent).data)
           setStale(tick.stale === true)
           const now = performance.now() / 1000
@@ -86,6 +106,7 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
     return () => {
       cancelled = true
       clearTimeout(retryTimer)
+      clearInterval(watchdog)
       source?.close()
     }
   }, [])

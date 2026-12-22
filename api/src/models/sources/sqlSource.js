@@ -18,6 +18,7 @@ import {
   slotCount,
   slotXZ,
   truckSlotXZ,
+  CORRIDOR_Z,
 } from '../world.js';
 import { buildPlantLayout, BLOCK_AISLES, PLANT_AISLES, PLANT_BAYS, EXPEDICIONES } from '../plantLayout.js';
 import { createMovementWatcher } from '../../watcher/movementWatcher.js';
@@ -66,7 +67,7 @@ const STOCK_WHERE = `WHERE ubicacion LIKE '60[23]%' OR ubicacion LIKE 'CAB[23]%'
 const SELECT_STOCK = `SELECT referencia, propietario, hu, ubicacion, cantidad, lote, albaran FROM dbo.stockSGADet ${STOCK_WHERE}`;
 // "Huella" del stock en una sola fila (~0,1 s): si no cambia, no hace falta descargar la tabla.
 const STOCK_CHECKSUM = `SELECT COUNT(*) AS n, CHECKSUM_AGG(BINARY_CHECKSUM(hu, ubicacion, cantidad, lote, referencia, propietario)) AS h FROM dbo.stockSGADet ${STOCK_WHERE}`;
-const FULL_READ_MS = 30_000;
+const FULL_READ_MS = 120_000;
 
 // Una entrada por bloque de estanterias: el bloque 2 son los pasillos 0-9 y el bloque 3 los 10-19 (misma estructura).
 const BLOCKS = [
@@ -167,8 +168,8 @@ export function classifyZona(code) {
   return null;
 }
 
-// Viajes que puede tener en cola la persona de una mesa; si se terminan mas de golpe, el resto sale ya en su playa.
-const MAX_VIAJES_MESA = 5;
+// Viajes que puede tener en cola la persona de las mesas; si se terminan mas de golpe, el resto sale ya en su playa.
+const MAX_VIAJES_MESA = 20;
 
 export function createSqlSource(env) {
   // La nave es la del plano (ver plantLayout.js): AISLES/BAYS del .env no aplican a este modo.
@@ -244,9 +245,22 @@ export function createSqlSource(env) {
   // de que referencia era un HU cuando desaparece del stock, asi que lo recuerda el visor (ver loadHuReferencias).
   const huRefConocidas = new Map();
 
+  // Foto de TODO el stock (no solo las zonas que dibuja el visor): donde esta cada HU y su albaran/pedido. Sirve para
+  // saber de donde sale un movimiento aunque el palet este en una zona no dibujada (RECEPCION_BLOQUE_1, miniload...).
+  const huUbicTodo = new Map();
+  const huAlbaranTodo = new Map();
+  const ubicacionDe = (hu) => huUbicacion.get(hu) ?? huUbicTodo.get(hu);
   async function loadHuReferencias() {
-    const r = await pool.request().query(`SELECT hu, referencia FROM dbo.stockSGADet WHERE hu IS NOT NULL AND referencia IS NOT NULL`);
-    for (const row of r.recordset) huRefConocidas.set(String(row.hu), String(row.referencia));
+    const r = await pool.request().query(`SELECT hu, referencia, ubicacion, albaran FROM dbo.stockSGADet WHERE hu IS NOT NULL`);
+    huUbicTodo.clear();
+    huAlbaranTodo.clear();
+    for (const row of r.recordset) {
+      const hu = String(row.hu).trim();
+      if (row.referencia != null) huRefConocidas.set(hu, String(row.referencia));
+      if (row.ubicacion != null) huUbicTodo.set(hu, String(row.ubicacion).trim().toUpperCase());
+      if (row.albaran != null && String(row.albaran).trim()) huAlbaranTodo.set(hu, String(row.albaran).trim());
+    }
+    return r.recordset.length;
   }
 
   /** Referencia de una bajada: por el HU o contenedor (con o sin el prefijo GS1 "00") o por lo que hay ahora en ese hueco. */
@@ -347,10 +361,11 @@ export function createSqlSource(env) {
   const takenFromPlaya = new Map(); // hu -> cuando se lo llevo el NPC
 
   /** Lee stockSGADet (si ha cambiado) y actualiza la rejilla + playas/cabeceras. Devuelve las posiciones que cambiaron. */
-  // --- personas de las mesas de consolidacion: llevan a las playas de expedicion SOLO lo que se termina en su mesa ---
-  const mesaQueues = Array.from({ length: 8 }, () => []);
+  // --- UNA persona en el centro de las mesas de consolidacion: lleva a las playas de agencia lo que se termina en ellas ---
+  const mesaQueue = [];
   const huMesa = new Map(); // HU/contenedor -> numero de la mesa MC donde se dejo
-  const expedidos = new Set(); // HU terminados en una mesa: lo unico que se pinta en las playas de expedicion
+  const mesaDeUsuario = new Map(); // usuario -> ultima mesa a la que llevo algo
+  const expedidos = new Set(); // HU ya llevados desde una mesa a su agencia: no se vuelven a animar
 
   /** Un bulto terminado en la mesa `mesa` pasa a la zona de expedicion `ubic`: lo lleva la persona de esa mesa. */
   function terminarExpedicion(mesa, hu, ubic, pedido) {
@@ -359,11 +374,10 @@ export function createSqlSource(env) {
     expedidos.add(hu);
     huMesa.delete(hu);
     console.log(`[stock] expedicion terminada ${pedido} (${hu}): MC ${mesa} -> ${ubic}`);
-    const queue = mesaQueues[mesa - 1];
-    if (queue.length >= MAX_VIAJES_MESA) return;
+    if (mesaQueue.length >= MAX_VIAJES_MESA) return;
     const to = endpointFor(destino, false, hu);
     liveHandledHu.add(hu);
-    queue.push({ hu, to, label: `expedición ${pedido || hu} a ${ubic}` });
+    mesaQueue.push({ mesa, hu, to, label: `expedición ${pedido || hu} de MC ${mesa} a ${ubic}` });
   }
 
   /** Cambio de ubicacion visto en el stock (el log de LUX no registra el traslado a la zona de expedicion). */
@@ -373,35 +387,36 @@ export function createSqlSource(env) {
     if (mesa) terminarExpedicion(mesa, hu, ubic, String(albaran ?? '').trim());
   }
 
-  /** Puesto de la persona de una mesa (dentro del cuadro) y hacia donde mira (a la mesa). */
+  /** Puesto DENTRO del cuadro junto a una mesa, y hacia donde se mira desde alli (a la mesa). */
   function puestoMesa(mesa) {
     const m = front.zones.find((z) => z.id === `MC${mesa}`);
-    return { casa: m.dentro, mirando: Math.atan2(m.x + m.w / 2 - m.dentro.x, m.z + m.d / 2 - m.dentro.z) };
+    return { punto: m.dentro, mirando: Math.atan2(m.x + m.w / 2 - m.dentro.x, m.z + m.d / 2 - m.dentro.z) };
   }
 
-  function makeMesaTask(mesa) {
-    const { casa, mirando } = puestoMesa(mesa);
-    const mirarMesa = (w) => {
-      w.heading = mirando;
-    };
-    return function mesaTask(w) {
-      const job = mesaQueues[mesa - 1].shift();
-      if (!job) return Math.hypot(w.x - casa.x, w.z - casa.z) > 0.3 ? [{ label: `Volviendo a la mesa MC ${mesa}`, points: [{ nav: true, ...casa }], onEnd: () => mirarMesa(w) }] : (mirarMesa(w), null);
-      return [
-        { label: `Recogiendo ${job.label}`, points: [{ nav: true, ...casa }], wait: 1.5, onArrive: () => mirarMesa(w), onEnd: () => { w.carrying = true; } },
-        {
-          label: `Llevando ${job.label}`,
-          points: [{ nav: true, ...job.to.point }],
-          wait: 1,
-          onEnd: () => {
-            w.carrying = false;
-            liveHandledHu.delete(job.hu);
-            job.to.done?.();
-          },
+  /** La persona de las mesas: espera en el centro, va a la mesa que ha terminado, lleva el bulto a su agencia y vuelve. */
+  function mesaTask(w) {
+    const centro = front.centroMesas;
+    const job = mesaQueue.shift();
+    if (!job) return Math.hypot(w.x - centro.x, w.z - centro.z) > 0.3 ? [{ label: 'Volviendo a las mesas', points: [{ nav: true, ...centro }] }] : null;
+    const { punto, mirando } = puestoMesa(job.mesa);
+    return [
+      { label: `Recogiendo ${job.label}`, points: [{ nav: true, ...punto }], wait: 1.5, onArrive: () => { w.heading = mirando; }, onEnd: () => { w.carrying = true; } },
+      {
+        label: `Llevando ${job.label}`,
+        points: [{ nav: true, ...job.to.point }],
+        wait: 1,
+        onEnd: () => {
+          w.carrying = false;
+          liveHandledHu.delete(job.hu);
+          job.to.done?.();
         },
-      ];
-    };
+      },
+    ];
   }
+
+  // Resultado de procesar las filas del stock: solo se rehace cuando se vuelven a leer (son ~29.000 y se recorrian
+  // enteras cada segundo aunque no hubiera cambiado nada).
+  let leido = null; // { rows, cab, playa }
 
   async function refresh() {
     const ck = (await pool.request().query(STOCK_CHECKSUM)).recordset[0];
@@ -414,14 +429,15 @@ export function createSqlSource(env) {
       lastFullRead = Date.now();
     }
     const rows = stockRows;
+    const nuevas = leido?.rows !== rows;
     const newOcc = new Map(); // id -> datos
-    const cabRows = [];
-    const playaRows = [];
+    const cabAll = [];
+    const playaAll = [];
     const newHuUbicacion = new Map();
     const newHuReferencia = new Map();
     const newHuAlbaran = new Map();
 
-    for (const row of rows) {
+    for (const row of nuevas ? rows : []) {
       if (row.hu != null) {
         const hu = String(row.hu);
         const ubic = String(row.ubicacion ?? '').trim().toUpperCase();
@@ -446,25 +462,28 @@ export function createSqlSource(env) {
         if (loc.aisle < 0 || loc.aisle >= aisles || loc.bay < 0 || loc.bay >= bays || loc.level < 0 || loc.level >= levels) continue;
         newOcc.set(encodeUbicacion(loc.aisle, loc.side, loc.bay, loc.level, aisles), data);
       } else if (loc.type === 'cab') {
-        // Si un NPC real lo tiene ahora mismo entre manos, no se muestra quieto en su sitio de origen (ver liveHandledHu).
-        if (data.sku && liveHandledHu.has(data.sku)) continue;
-        cabRows.push({ ...loc, ...data });
+        cabAll.push({ ...loc, ...data });
       } else if (loc.type === 'playa') {
-        if (zona?.type === 'playa' && !expedidos.has(data.sku)) continue; // expediciones: solo lo terminado en una mesa
-        if (data.sku && liveHandledHu.has(data.sku)) continue;
-        playaRows.push({ ...loc, ...data });
+        playaAll.push({ ...loc, ...data });
       }
     }
 
-    huUbicacion = newHuUbicacion;
-    huReferencia = newHuReferencia;
-    huAlbaran = newHuAlbaran;
+    if (nuevas) {
+      leido = { rows, cab: cabAll, playa: playaAll };
+      huUbicacion = newHuUbicacion;
+      huReferencia = newHuReferencia;
+      huAlbaran = newHuAlbaran;
+    }
+    // Si un NPC real lo tiene ahora mismo entre manos, no se muestra quieto en su sitio (ver liveHandledHu).
+    const libre = (p) => !(p.sku && liveHandledHu.has(p.sku));
+    const cabRows = leido.cab.filter(libre);
+    const playaRows = leido.playa.filter(libre);
     for (const [hu, m] of huMovedFrom) if (Date.now() - m.at > 5 * 60_000) huMovedFrom.delete(hu);
 
     // Posiciones a las que les cambio el calor/clase ABC (ver computeRotation) aunque el stock no.
     const changed = [...rotationChanged];
     rotationChanged.clear();
-    for (const id of occupiedIds) {
+    for (const id of nuevas ? occupiedIds : []) {
       if (!newOcc.has(id)) {
         const p = byId.get(id);
         Object.assign(p, { status: 'free', sku: null, desc: null, client: null, qty: 0, lot: null, ref: null, rot: 0, abc: null });
@@ -478,7 +497,7 @@ export function createSqlSource(env) {
       Object.assign(p, { status: 'occupied' }, data, rotationOf(data.desc));
       changed.push(p);
     }
-    occupiedIds = new Set(newOcc.keys());
+    if (nuevas) occupiedIds = new Set(newOcc.keys());
 
     // Cabeceras y playas: no traen hueco propio, se reparten por orden estable (por `sku`, el hu del palet) dentro de cada zona.
     const pallets = [];
@@ -568,21 +587,52 @@ export function createSqlSource(env) {
   // movimientos van siempre al MISMO hueco del pool (sticky), nunca a dos a la vez por repartirse por turno
   // entre las dos que hubiera libres. El hueco se libera (para otro usuario) en cuanto se queda sin trabajo
   // pendiente -- ver transpaletaSlotFor/makeTranspaletaTask.
-  const TRANSPALETA_POOL = 4;
-  const transpaletaQueues = Array.from({ length: TRANSPALETA_POOL }, () => []);
-  const transpaletaSlotByUsuario = new Map(); // usuario -> hueco, solo mientras tiene trabajo pendiente o en curso
-  function transpaletaSlotFor(usuario) {
-    if (usuario && transpaletaSlotByUsuario.has(usuario)) return transpaletaSlotByUsuario.get(usuario);
-    const free = transpaletaQueues.findIndex((q, i) => q.length === 0 && ![...transpaletaSlotByUsuario.values()].includes(i));
-    const slot = free !== -1 ? free : transpaletaQueues.reduce((best, q, i) => (q.length < transpaletaQueues[best].length ? i : best), 0);
-    if (usuario) transpaletaSlotByUsuario.set(usuario, slot);
+  // --- operarios: UN muñeco por usuario real (transpaleta o a pie), que se crea con su primer evento, enlaza cada
+  // trabajo desde donde acabo el anterior y se va a casa tras IDLE_LEAVE_MS sin eventos. No hay un numero fijo.
+  const transpaletaQueues = [];
+  const slotOnFoot = [];
+  const slotWorkers = []; // hueco -> NPC (ver crearOperario)
+  const transpaletaSlotByUsuario = new Map(); // usuario -> hueco, hasta que se va a casa o se sube a una trilateral
+  const puestoDeUsuario = new Map(); // usuario -> 'trilateral' | 'transpaleta': que esta usando segun su ultimo evento
+  const ultimaPosicion = new Map(); // usuario -> donde se le vio por ultima vez, para seguir desde ahi
+  const SIN_USUARIO = '?';
+
+  function crearOperario() {
+    const slot = transpaletaQueues.length;
+    transpaletaQueues.push([]);
+    slotOnFoot.push(false);
+    const w = mkWorker(`LIVE-P${slot + 1}`, 'Transpaleta (movimiento real)', 'liveMove', front.salida.x, front.salida.z, 3.4, makeTranspaletaTask(slot));
+    slotWorkers.push(w);
+    liveWorkers.push(w);
     return slot;
   }
-  // Si el operario de ese hueco esta (o va a quedar, por lo que ya tiene en cola) a pie recepcionando, antes de un
-  // transporte tiene que volver andando a por su transpaleta aparcada (ver recepcionLegs/remountLegs).
-  const slotOnFoot = new Array(TRANSPALETA_POOL).fill(false);
+
+  /** Hueco del operario `usuario`; si no esta en pantalla, entra por la puerta de personal (salvo que venga de una trilateral). */
+  function transpaletaSlotFor(usuario = SIN_USUARIO) {
+    const key = usuario ?? SIN_USUARIO;
+    puestoDeUsuario.set(key, 'transpaleta');
+    bajarDeTrilateral(key);
+    let slot = transpaletaSlotByUsuario.get(key);
+    if (slot === undefined) {
+      const libre = slotWorkers.findIndex((w, i) => !w.hasWorked && !w.leg && w.legs.length === 0 && transpaletaQueues[i].length === 0 && ![...transpaletaSlotByUsuario.values()].includes(i));
+      slot = libre !== -1 ? libre : crearOperario();
+      transpaletaSlotByUsuario.set(key, slot);
+      const p = ultimaPosicion.get(key) ?? front.salida;
+      Object.assign(slotWorkers[slot], { x: p.x, z: p.z, liveUser: usuario, carrying: false, idleAction: null });
+    }
+    const w = slotWorkers[slot];
+    w.lastEventAt = Date.now();
+    // Se estaba yendo a casa y vuelve a tener trabajo: se da la vuelta.
+    if (w.leaving) {
+      Object.assign(w, { legs: [], leg: null, path: [], arrived: false, wait: 0, leaving: false });
+      if (w.onFoot) slotOnFoot[slot] = true;
+    }
+    return slot;
+  }
+
   function enqueueTranspaleta(usuario, job) {
     const slot = transpaletaSlotFor(usuario);
+    // Si esta (o va a quedar, por lo que ya tiene en cola) a pie, antes tiene que volver a por su transpaleta.
     if (slotOnFoot[slot]) {
       transpaletaQueues[slot].push({ remount: true, usuario });
       slotOnFoot[slot] = false;
@@ -593,6 +643,37 @@ export function createSqlSource(env) {
     const slot = transpaletaSlotFor(usuario);
     transpaletaQueues[slot].push({ recepcion, usuario });
     slotOnFoot[slot] = true;
+  }
+
+  /** El operario deja de verse (llego a casa, o se ha subido a una trilateral) y su muñeco queda libre. */
+  function retirarOperario(slot) {
+    const w = slotWorkers[slot];
+    for (const [usuario, s] of transpaletaSlotByUsuario) {
+      if (s !== slot) continue;
+      transpaletaSlotByUsuario.delete(usuario);
+      recepcionByUser.delete(usuario);
+    }
+    slotOnFoot[slot] = false;
+    Object.assign(w, { hasWorked: false, leaving: false, liveUser: null, idleAction: null, carrying: false, legs: [], leg: null, path: [], arrived: false, wait: 0, parked: null, onFoot: false, role: 'liveMove', speed: 3.4 });
+  }
+
+  /** El conductor de una trilateral parada se baja y sale andando hacia casa. */
+  function conductorACasa(usuario, aisle) {
+    trilateralAisleByUser.delete(usuario);
+    ultimaPosicion.set(usuario, { x: aisleX(aisle), z: CORRIDOR_Z });
+    const slot = transpaletaSlotFor(usuario);
+    Object.assign(slotWorkers[slot], { hasWorked: true, onFoot: true, role: 'receiver', speed: 1.4, lastEventAt: 0 });
+  }
+
+  /** El usuario ha dejado la trilateral (su evento es de transpaleta o a pie): la maquina se queda sin conductor. */
+  function bajarDeTrilateral(usuario) {
+    const aisle = trilateralAisleByUser.get(usuario);
+    if (aisle === undefined) return;
+    const t = liveWorkers.find((x) => x.id === `LIVE-T${aisle + 1}`);
+    if (t?.liveUser !== usuario) return;
+    ultimaPosicion.set(usuario, { x: aisleX(aisle), z: CORRIDOR_Z });
+    t.liveUser = null;
+    trilateralAisleByUser.delete(usuario);
   }
   // HU que un NPC real tiene entre manos (desde que se encola el movimiento hasta que lo deja en su destino):
   // mientras tanto no se muestra como palet estatico de cabecera/playa, para no verlo dos veces a la vez
@@ -680,6 +761,7 @@ export function createSqlSource(env) {
       return;
     }
     if (destLoc?.type === 'mesa' && mov.hu) huMesa.set(mov.hu, destLoc.mesa);
+    if (destLoc?.type === 'mesa' && mov.usuario) mesaDeUsuario.set(mov.usuario, destLoc.mesa);
     // De una mesa a expedicion lo lleva la persona de la mesa, no una transpaleta.
     if (origLoc?.type === 'mesa' && classifyZona(mov.destino)?.type === 'playa' && mov.hu) {
       terminarExpedicion(origLoc.mesa, mov.hu, mov.destino, mov.referencia ?? '');
@@ -726,9 +808,9 @@ export function createSqlSource(env) {
   function handleTraedorMove(mov) {
     let hu = mov.hu;
     // Algunos lectores dan el SSCC con su prefijo GS1 "00" delante (20 digitos); en el stock va sin el.
-    if (!huUbicacion.has(hu) && /^00\d{18}$/.test(hu) && huUbicacion.has(hu.slice(2))) hu = hu.slice(2);
+    if (!ubicacionDe(hu) && /^00\d{18}$/.test(hu) && ubicacionDe(hu.slice(2))) hu = hu.slice(2);
     const destino = String(mov.destino).toUpperCase();
-    let origen = huUbicacion.get(hu) ?? '';
+    let origen = ubicacionDe(hu) ?? '';
     // Si el stock ya refleja el movimiento (el palet ya figura en su destino), el origen es de donde venia.
     if (origen && origen === destino) origen = huMovedFrom.get(hu)?.from ?? '';
     // Una transpaleta no saca palets de la estanteria: si el stock aun lo tiene en un hueco de rack, es que la
@@ -745,9 +827,12 @@ export function createSqlSource(env) {
       const queue = transpaletaQueues[slot];
       const job = queue.shift();
       if (!job) {
-        // sin mas trabajo pendiente para el usuario que tenia este hueco: se libera para otro usuario real (salvo si
-        // esta a pie recepcionando: su transpaleta sigue aparcada esperandole).
-        if (!w.onFoot) for (const [usuario, s] of transpaletaSlotByUsuario) if (s === slot) transpaletaSlotByUsuario.delete(usuario);
+        if (w.liveUser) ultimaPosicion.set(w.liveUser, { x: w.x, z: w.z });
+        // Ha pasado a una trilateral: ya no esta aqui.
+        if (puestoDeUsuario.get(w.liveUser ?? SIN_USUARIO) === 'trilateral' || (!w.hasWorked && !w.leg)) {
+          retirarOperario(slot);
+          return null;
+        }
         return leaveIfIdle(w, slot);
       }
       const legs = job.recepcion ? recepcionLegs(w, job, slot, queue) : job.remount ? remountLegs(w, job) : transpaletaLegsFor(w, job);
@@ -756,29 +841,29 @@ export function createSqlSource(env) {
     };
   }
 
-  // Un NPC que lleva IDLE_LEAVE_MS sin hacer nada: la trilateral vuelve a su cabecera, y la transpaleta (o el operario
-  // de muelle) se va por el lateral, por la puerta externa, a otra zona y deja de verse hasta su siguiente tarea.
+  // Quien lleva IDLE_LEAVE_MS sin eventos se va a casa: aparca la transpaleta, sale andando por la entrada de
+  // oficinas y deja de verse. La trilateral vuelve a su cabecera.
   const IDLE_LEAVE_MS = 5 * 60_000;
   function idleMs(w) {
     if (!w.idleSince) w.idleSince = Date.now();
     return Date.now() - w.idleSince;
   }
   function leaveIfIdle(w, slot = null) {
-    if (!w.hasWorked || w.leaving || idleMs(w) < IDLE_LEAVE_MS) return null;
+    const quieto = slot !== null ? Date.now() - (w.lastEventAt ?? 0) : idleMs(w);
+    if (!w.hasWorked || w.leaving || quieto < IDLE_LEAVE_MS) return null;
     w.leaving = true;
     const who = w.liveUser ? ` [${w.liveUser}]` : '';
     const gone = () => {
       if (slot !== null) {
-        for (const [usuario, s] of transpaletaSlotByUsuario) if (s === slot) transpaletaSlotByUsuario.delete(usuario);
-        slotOnFoot[slot] = false;
+        ultimaPosicion.delete(w.liveUser);
+        retirarOperario(slot);
+      } else {
+        Object.assign(w, { hasWorked: false, leaving: false, idleSince: null, idleAction: null, carrying: false });
       }
-      if (w.liveUser) recepcionByUser.delete(w.liveUser);
-      Object.assign(w, { hasWorked: false, leaving: false, idleSince: null, liveUser: null, idleAction: null, carrying: false });
     };
-    const leave = { label: `Se va a otra zona${who}`, points: [{ nav: true, ...front.externalDoor }], onEnd: gone };
-    // A pie (recepcionando): primero vuelve a por su transpaleta aparcada.
-    if (w.onFoot && w.parked) return [{ label: `Volviendo a la transpaleta${who}`, points: [{ nav: true, x: w.parked.x, z: w.parked.z }], onEnd: () => unparkTranspaleta(w) }, leave];
-    return [leave];
+    const aCasa = { label: `esperando tarea${who}`, points: [{ nav: true, ...front.salida }], onEnd: gone };
+    if (slot === null || w.onFoot) return [aCasa];
+    return [{ label: `Aparcando para irse a casa${who}`, points: [], onEnd: () => parkTranspaleta(w) }, aCasa];
   }
 
   // --- recepcion a pie: el operario aparca su transpaleta junto a la mini-playa 210B y va andando a la playa ---
@@ -789,7 +874,7 @@ export function createSqlSource(env) {
   function parkingSpot(slot) {
     const x = parkingRef ? parkingRef.x + parkingRef.w / 2 : front.externalDoor.x;
     const z0 = parkingRef ? parkingRef.z - 1.3 : front.externalDoor.z;
-    return { x: x + (slot >= 3 ? 0.9 : 0), z: z0 - Math.min(slot, 2) * 2.35 };
+    return { x: x + Math.floor(slot / 3) * 0.95, z: z0 - (slot % 3) * 2.35 };
   }
   function parkTranspaleta(w) {
     Object.assign(w, { parked: { x: w.x, z: w.z, heading: w.heading }, onFoot: true, role: 'receiver', speed: 1.4, carrying: false });
@@ -823,8 +908,17 @@ export function createSqlSource(env) {
   }
 
   function recepcionLegs(w, job, slot, queue) {
-    const { albaran, hu, notBefore } = job.recepcion;
+    const { albaran, hu, notBefore, tipo, mesa } = job.recepcion;
     const who = job.usuario ? ` [${job.usuario}]` : '';
+    if (tipo === 'consolidacion') {
+      const label = `Consolidando en MC ${mesa}${who}`;
+      w.liveUser = job.usuario ?? null;
+      w.idleAction = label;
+      const legs = w.onFoot ? [] : [{ label: `Aparcando para consolidar${who}`, points: [], onEnd: () => parkTranspaleta(w) }];
+      const { punto, mirando } = puestoMesa(mesa);
+      legs.push({ label, points: [{ nav: true, ...punto }], onArrive: () => { w.heading = mirando; } });
+      return legs;
+    }
     // LUX solo da un id interno de la recepcion (p.ej. 19423): el albaran real es el del stock del HU recien dado de alta.
     const stRec = recepcionByUser.get(job.usuario);
     const real = (hu && huAlbaran.get(hu)) || stRec?.albaranReal || null;
@@ -849,7 +943,11 @@ export function createSqlSource(env) {
   }
 
   function remountLegs(w, job) {
-    if (!w.onFoot || !w.parked) return null;
+    if (!w.onFoot || !w.parked) {
+      // A pie sin transpaleta aparcada (era conductor de trilateral): coge una donde esta.
+      if (w.onFoot) Object.assign(w, { onFoot: false, role: 'liveMove', speed: 3.4, idleAction: null });
+      return null;
+    }
     const who = job.usuario ? ` [${job.usuario}]` : '';
     w.idleAction = null;
     return [{ label: `Volviendo a la transpaleta${who}`, points: [{ nav: true, x: w.parked.x, z: w.parked.z }], onEnd: () => unparkTranspaleta(w) }];
@@ -871,6 +969,22 @@ export function createSqlSource(env) {
         if (real && st) st.albaranReal = real;
       })
       .catch(() => {});
+  }
+
+  /**
+   * Consolidando en una mesa (ver parseConsolidacionStep): el log no dice cual, es la del contenedor que se mira o la
+   * ultima a la que ese usuario llevo algo. El operario aparca donde esta y va a pie a la mesa.
+   */
+  function handleConsolidacion({ usuario, contenedor }) {
+    const enStock = classifyZona(stockUbicacionOf(contenedor).ubic);
+    const mesa = (enStock?.type === 'mesa' ? enStock.mesa : undefined) ?? huMesa.get(contenedor) ?? mesaDeUsuario.get(usuario);
+    if (!mesa) return;
+    const slot = transpaletaSlotFor(usuario); // cuenta como evento: no se va a casa mientras consolida
+    const w = slotWorkers[slot];
+    if (w.consolidando === mesa && slotOnFoot[slot]) return; // ya esta (o va) alli
+    w.consolidando = mesa;
+    console.log(`[lux] ${usuario} consolida en la mesa MC ${mesa}`);
+    enqueueRecepcion(usuario, { tipo: 'consolidacion', mesa });
   }
 
   /** Pedido que se prepara en su playa (ver parsePreparacionStep): el operario va a pie junto al contenedor. */
@@ -900,6 +1014,10 @@ export function createSqlSource(env) {
     if (!s.usuario) return;
     if (s.kind === 'preparacion') {
       handlePreparacion(s);
+      return;
+    }
+    if (s.kind === 'consolidacion') {
+      handleConsolidacion(s);
       return;
     }
     if (s.hu && s.kind !== 'inicio') lookupAlbaranReal(s.usuario, s.hu);
@@ -950,10 +1068,13 @@ export function createSqlSource(env) {
     return function trilateralTask(w) {
       const legs = trilateralJobLegs(aisleIdx, w);
       if (legs) w.idleSince = null;
-      else if (idleMs(w) >= IDLE_LEAVE_MS && Math.abs(w.z - MOUTH) > 0.5) {
-        // 5 min sin tareas lejos de la boca: vuelve a la cabecera y espera alli.
+      else if (idleMs(w) >= IDLE_LEAVE_MS) {
+        if (Math.abs(w.z - MOUTH) > 0.5) {
+          return [{ label: 'Volviendo a la cabecera', fork: 0.35, points: [{ x: aisleX(aisleIdx), z: MOUTH, rev: MOUTH < w.z }], onEnd: () => { w.carrying = false; } }];
+        }
+        if (w.liveUser) conductorACasa(w.liveUser, aisleIdx);
+        w.liveUser = null;
         w.idleSince = null;
-        return [{ label: 'Volviendo a la cabecera', fork: 0.35, points: [{ x: aisleX(aisleIdx), z: MOUTH, rev: MOUTH < w.z }], onEnd: () => { w.carrying = false; } }];
       }
       return legs;
     };
@@ -1121,8 +1242,8 @@ export function createSqlSource(env) {
   /** Ubicacion actual en el stock de un HU/contenedor escaneado (con o sin el prefijo GS1 "00" del SSCC). */
   function stockUbicacionOf(code) {
     let hu = String(code ?? '').trim();
-    if (!huUbicacion.has(hu) && /^00\d{18}$/.test(hu) && huUbicacion.has(hu.slice(2))) hu = hu.slice(2);
-    return { hu: huUbicacion.has(hu) ? hu : null, ubic: huUbicacion.get(hu) ?? '' };
+    if (!ubicacionDe(hu) && /^00\d{18}$/.test(hu) && ubicacionDe(hu.slice(2))) hu = hu.slice(2);
+    return { hu: ubicacionDe(hu) ? hu : null, ubic: ubicacionDe(hu) ?? '' };
   }
 
   /**
@@ -1178,6 +1299,10 @@ export function createSqlSource(env) {
   const trilateralAisleByUser = new Map();
   function claimTrilateralUser(usuario, aisle) {
     if (!usuario) return;
+    // Sube a la trilateral: su muñeco de transpaleta o a pie, si no tiene nada pendiente, desaparece ya.
+    puestoDeUsuario.set(usuario, 'trilateral');
+    const propio = transpaletaSlotByUsuario.get(usuario);
+    if (propio !== undefined && transpaletaQueues[propio].length === 0 && !slotWorkers[propio].leg && slotWorkers[propio].legs.length === 0) retirarOperario(propio);
     const prev = trilateralAisleByUser.get(usuario);
     trilateralAisleByUser.set(usuario, aisle);
     if (prev === undefined || prev === aisle) return;
@@ -1507,14 +1632,8 @@ export function createSqlSource(env) {
 
   const liveWorkers = [
     ...Array.from({ length: aisles }, (_, a) => mkWorker(`LIVE-T${a + 1}`, `Trilateral pasillo ${a + 1}`, 'trilateral', aisleX(a), MOUTH, 4, makeTrilateralTask(a))),
-    ...Array.from({ length: TRANSPALETA_POOL }, (_, i) =>
-      mkWorker(`LIVE-P${i + 1}`, 'Transpaleta (movimiento real)', 'liveMove', front.externalDoor.x, front.externalDoor.z, 3.4, makeTranspaletaTask(i)),
-    ),
     ...front.docks.map((d) => mkWorker(`LOADER-${d.id}`, `Carga/descarga ${d.id}`, 'liveMove', d.lateral ? d.x - 3.5 : d.x, d.lateral ? d.z - 7 : d.z, 3.4, makeLoaderTask(d.num))),
-    ...Array.from({ length: 8 }, (_, i) => {
-      const { casa, mirando } = puestoMesa(i + 1);
-      return { ...mkWorker(`MESA-${i + 1}`, `Mesa MC ${i + 1}`, 'packer', casa.x, casa.z, 1.6, makeMesaTask(i + 1)), heading: mirando };
-    }),
+    mkWorker('MESA-1', 'Expediciones MC', 'packer', front.centroMesas.x, front.centroMesas.z, 1.6, mesaTask),
   ];
 
   const hasLuxConfig = env.LUX_BASE_URL && env.LUX_USERNAME && env.LUX_PASSWORD && env.LUX_MOBILE_LOG_PATH && env.LUX_WAREHOUSE;
@@ -1547,6 +1666,22 @@ export function createSqlSource(env) {
   const ANIM_STEP_S = 0.25;
   let animTimer = null;
 
+  /**
+   * Cuanto se acelera un NPC (x1 a x3) segun el trabajo que tiene en cola: el operario real no espera a que acabe su
+   * animacion, y a velocidad normal el retraso se iba acumulando.
+   */
+  function ritmo(w) {
+    const [, tipo, resto] = /^(LIVE-T|LIVE-P|LOADER-M|MESA-)(\d+)$/.exec(w.id) ?? [];
+    const n = Number(resto);
+    const pendientes =
+      tipo === 'LIVE-T' ? (trilateralQueueByAisle.get(n - 1)?.length ?? 0) / 3 // cada movimiento son varias acciones
+      : tipo === 'LIVE-P' ? transpaletaQueues[n - 1].length
+      : tipo === 'LOADER-M' ? (loaderQueueByMuelle.get(n)?.length ?? 0)
+      : tipo === 'MESA-' ? mesaQueue.length
+      : 0;
+    return Math.min(3, 1 + pendientes * 0.6);
+  }
+
   const isVisibleWorker = (w) => w.role !== 'liveMove' || w.action !== 'Esperando' || idleButVisible(w);
 
   function idleButVisible(w) {
@@ -1567,7 +1702,14 @@ export function createSqlSource(env) {
       // reintentar (ver server.js) sin 'Global connection already exists'.
       try {
         pool = await mssql.connect(config);
+        // Arranque en orden: 1) se marca hasta donde llega el log ahora; 2) barrida de TODO el stock del almacen; 3) se
+        // pinta el estado; 4) solo entonces empiezan los eventos (mas abajo), asi ninguno se interpreta con un stock viejo.
+        await movementWatcher?.prime().catch((err) => console.warn(`[arranque] no se pudo marcar el log de LUX: ${err.message}`));
+        const t0 = Date.now();
+        const n = await loadHuReferencias();
+        console.log(`[arranque] barrida de stock: ${n} HU de todo el almacen leidos en ${((Date.now() - t0) / 1000).toFixed(1)} s`);
         await refresh();
+        console.log(`[arranque] estado pintado: ${occupiedIds.size} huecos de estanteria ocupados; se escuchan los eventos`);
       } catch (err) {
         pool = undefined;
         await mssql.close().catch(() => {});
@@ -1594,7 +1736,7 @@ export function createSqlSource(env) {
         // Las personas de las mesas no ceden el paso ni lo cierran: quietas en su puesto, a menos de 1,3 m del recorrido
         // de la vecina, la dejaban parada para siempre (ver blockedByOther en taskEngine).
         const estorban = visible.filter((w) => w.role !== 'packer');
-        liveWorkers.forEach((w) => stepWorker(w, ANIM_STEP_S, w.role === 'packer' ? [] : estorban));
+        liveWorkers.forEach((w) => stepWorker(w, ANIM_STEP_S * ritmo(w), w.role === 'packer' ? [] : estorban));
         stepRealTrucks(ANIM_STEP_S);
       }, ANIM_STEP_S * 1000);
     },
@@ -1607,7 +1749,7 @@ export function createSqlSource(env) {
         .filter(isVisibleWorker)
         .map((w) => ({
           id: w.id,
-          name: w.onFoot ? (w.idleAction?.startsWith('Preparando') ? 'Preparación (a pie)' : 'Recepción (a pie)') : w.name,
+          name: w.onFoot ? (w.idleAction?.startsWith('Preparando') ? 'Preparación (a pie)' : w.idleAction?.startsWith('Consolidando') ? 'Consolidación (a pie)' : w.idleAction ? 'Recepción (a pie)' : w.liveUser ?? 'A pie') : w.id.startsWith('LIVE-P') && w.liveUser ? w.liveUser : w.name,
           role: w.role,
           x: Math.round(w.x * 100) / 100,
           z: Math.round(w.z * 100) / 100,

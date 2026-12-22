@@ -6,6 +6,7 @@ import { AISLE_GAP, LEVEL_H, SIDE_OFF } from '../models/geometry'
 import { ROLE_CODE, ROLE_COLOR } from '../models/types'
 import type { Truck, Worker } from '../models/types'
 import { hash, useSmoothMove } from './motion'
+import { PalletInstances } from './Instanced'
 
 const WOOD = '#a67c52'
 const CARTONS = ['#c9a36b', '#b98f5a', '#d6b98a', '#a9b9c9', '#c4a57a']
@@ -108,7 +109,7 @@ function Badge({ worker, hover, y }: { worker: Worker; hover: boolean; y: number
   const triNum = /(\d+)$/.exec(worker.id)?.[1] ?? String(Math.round(worker.x / AISLE_GAP) + 1)
   const code = worker.role === 'trilateral' ? triNum : `${ROLE_CODE[worker.role]}${n}`
   return (
-    <Tag position={[0, y, 0]} zIndexRange={hover ? [30, 20] : [5, 0]}>
+    <Tag position={[0, y, 0]} zIndexRange={hover ? [30, 20] : [5, 0]} far={Infinity}>
       {hover ? (
         <div className="tag" style={{ borderColor: color }}>
           <b style={{ color }}>{worker.name}</b> {worker.action}
@@ -525,11 +526,10 @@ export function TruckModel({ truck }: { truck: Truck }) {
       {[L / 2 - 3.2, L / 2 - 1.95, L / 2 - 0.7].flatMap((z) => [-1.38, 1.38].map((x) => <Wheel key={`${x}${z}`} x={x} z={z} />))}
 
       {/* palets dentro del remolque: fila 0 al fondo (se llena primero), 3 de ancho */}
-      {truck.inside.map((i) => (
-        <group key={i} position={[((i % 3) - 1) * 0.82, 0.29, -L / 2 + 0.75 + Math.floor(i / 3) * 1.2]}>
-          <PalletLoad seed={truck.id + i} h={1.2} lite />
-        </group>
-      ))}
+      <PalletInstances
+        h={1.2}
+        items={truck.inside.map((i) => ({ id: `${truck.id}-${i}`, x: ((i % 3) - 1) * 0.82, y: 0.29, z: -L / 2 + 0.75 + Math.floor(i / 3) * 1.2, color: CARTONS[hash(truck.id + i) % CARTONS.length] }))}
+      />
 
       {/* cabeza tractora */}
       <group position={[0, 0, -(L - 10) / 2]}>

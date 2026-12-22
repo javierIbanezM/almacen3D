@@ -65,6 +65,9 @@ export function createTaskEngine(nav) {
     const dz = next.z - w.z;
     for (const o of others) {
       if (o === w || o.x == null || String(o.id) >= String(w.id)) continue;
+      // A uno que esta quieto (esperando trabajo, a pie en su tarea) no se le cede el paso: no se va a apartar y
+      // dejaba parado al que venia hasta que se fuera a casa.
+      if (o.path && o.path.length === 0) continue;
       const ox = o.x - w.x;
       const oz = o.z - w.z;
       if (Math.hypot(ox, oz) < MIN_WORKER_GAP && ox * dx + oz * dz > 0) return true;

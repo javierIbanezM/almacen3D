@@ -377,6 +377,7 @@ export function createNav(front, aisles, bays) {
     const goal = t[1] * nx + t[0];
     const g = new Float32Array(nx * nz).fill(Infinity);
     const from = new Int32Array(nx * nz).fill(-1);
+    const done = new Uint8Array(nx * nz);
     const heap = new MinHeap();
     const start = s[1] * nx + s[0];
     g[start] = 0;
@@ -384,11 +385,14 @@ export function createNav(front, aisles, bays) {
     const h = (i, j) => {
       const dx = Math.abs(i - t[0]);
       const dz = Math.abs(j - t[1]);
-      return dx + dz + (SQ2 - 2) * Math.min(dx, dz);
+      // Estimacion un 15 % optimista de mas: explora bastantes menos celdas y la ruta apenas se alarga.
+      return (dx + dz + (SQ2 - 2) * Math.min(dx, dz)) * 1.15;
     };
     while (heap.size) {
       const [, cur] = heap.pop();
       if (cur === goal) break;
+      if (done[cur]) continue; // entrada antigua del monton: esa celda ya se expandio
+      done[cur] = 1;
       const ci = cur % nx;
       const cj = (cur - ci) / nx;
       for (const [di, dj, cost] of DIRS) {
@@ -432,8 +436,19 @@ export function createNav(front, aisles, bays) {
       const out = [pts[0]];
       let anchor = 0;
       while (anchor < pts.length - 1) {
-        let j = pts.length - 1;
-        while (j > anchor + 1 && !lineClear(pts[anchor], pts[j])) j--;
+        // Punto mas lejano visible a saltos que doblan y luego se parten: probar desde el final uno a uno costaba
+        // 200 ms en las rutas largas, y mientras tanto no avanzaba ninguna animacion.
+        let j = anchor + 1;
+        let salto = 1;
+        const ve = (k) => k < pts.length && lineClear(pts[anchor], pts[k]);
+        while (ve(j + salto)) {
+          j += salto;
+          salto *= 2;
+        }
+        while (salto > 1) {
+          salto >>= 1;
+          if (ve(j + salto)) j += salto;
+        }
         out.push(pts[j]);
         anchor = j;
       }

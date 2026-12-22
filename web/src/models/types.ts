@@ -263,7 +263,7 @@ export const ROLE_LABEL: Record<WorkerRole, string> = {
   receiver: 'Recepción a pie (amarillo)',
   trilateral: 'Trilateral (naranja)',
   liveMove: 'Movimiento real (cian)',
-  packer: 'Mesas MC (rosa)',
+  packer: 'Expediciones MC (rosa)',
 }
 
 export const ROLE_CODE: Record<WorkerRole, string> = { loader: 'C', orderPicker: 'P', putaway: 'U', unloader: 'D', receiver: 'R', trilateral: 'T', liveMove: 'M', packer: 'MC' }

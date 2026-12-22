@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { ABC_COLOR, heatColor } from '../models/colors'
 import { ROLE_COLOR, ROLE_LABEL, STATUSES, STATUS_COLOR, STATUS_LABEL } from '../models/types'
+import { searchWarehouse } from '../models/search'
 import type { Abc, Entities, Kpis, Pos, Proposal, Status, ViewMode, WorkerRole } from '../models/types'
 
 const nf = new Intl.NumberFormat('es-CL')
@@ -20,13 +21,8 @@ interface LeftPanelProps {
   onToggleStatus: (s: Status) => void
   onZone: (z: string | null) => void
   onPick: (id: string) => void
+  onPickPallet: (id: string) => void
   onMode: (m: ViewMode) => void
-}
-
-function matches(p: Pos, q: string): boolean {
-  const n = q.trim().toLowerCase()
-  if (!n) return false
-  return [p.id, p.sku, p.desc, p.lot, p.client].some((v) => v?.toLowerCase().includes(n))
 }
 
 function Kpi({ label, value }: { label: string; value: string | number }) {
@@ -41,7 +37,7 @@ function Kpi({ label, value }: { label: string; value: string | number }) {
 function Occupancy(p: LeftPanelProps) {
   const { kpis, entities, dockIds, positions } = p
   const [query, setQuery] = useState('')
-  const results = useMemo(() => (query.trim() ? positions.filter((x) => matches(x, query)).slice(0, 8) : []), [positions, query])
+  const results = useMemo(() => searchWarehouse(positions, entities.pallets, query), [positions, entities.pallets, query])
   const stateText = { queue: 'ingresando', waiting: 'en espera', arriving: 'llegando', docked: 'en muelle', leaving: 'saliendo' } as const
 
   return (
@@ -100,18 +96,28 @@ function Occupancy(p: LeftPanelProps) {
 
       <section>
         <h3>Buscar SKU, cliente o ubicación</h3>
-        <input className="search" value={query} maxLength={64} placeholder="SKU-12000, C-D-045-03, cliente…" onChange={(e) => setQuery(e.target.value)} />
+        <input className="search" value={query} maxLength={64} placeholder="HU, referencia, cliente, 602A…, E208, MRW" onChange={(e) => setQuery(e.target.value)} />
         {results.length > 0 && (
           <ul className="results">
-            {results.map((r) => (
-              <li key={r.id}>
-                <button onClick={() => p.onPick(r.id)}>
-                  <i style={{ background: STATUS_COLOR[r.status] }} />
-                  <b>{r.id}</b>
-                  <span>{r.sku ?? STATUS_LABEL[r.status]}</span>
-                </button>
-              </li>
-            ))}
+            {results.map((r) =>
+              r.type === 'rack' ? (
+                <li key={r.pos.id}>
+                  <button onClick={() => p.onPick(r.pos.id)}>
+                    <i style={{ background: STATUS_COLOR[r.pos.status] }} />
+                    <b>{r.pos.id}</b>
+                    <span>{r.pos.desc ?? r.pos.sku ?? STATUS_LABEL[r.pos.status]}</span>
+                  </button>
+                </li>
+              ) : (
+                <li key={r.pallet.id}>
+                  <button onClick={() => p.onPickPallet(r.pallet.id)}>
+                    <i style={{ background: r.pallet.kind === 'des' || r.pallet.kind === 'out' ? '#ef4444' : '#22c55e' }} />
+                    <b>{r.ubic}</b>
+                    <span>{r.pallet.desc ?? r.pallet.sku ?? '—'}</span>
+                  </button>
+                </li>
+              ),
+            )}
           </ul>
         )}
         {query.trim() && results.length === 0 && <p className="muted">Sin resultados</p>}

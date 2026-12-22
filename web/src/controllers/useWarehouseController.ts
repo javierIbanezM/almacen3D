@@ -90,6 +90,17 @@ export function useWarehouseController() {
     [data, goto],
   )
 
+  /** Palet de playa, cabecera o agencia elegido en el buscador: abre su ficha y lleva la camara hasta el. */
+  const focusPallet = useCallback(
+    (id: string) => {
+      const p = data?.entities.pallets.find((x) => x.id === id)
+      setSelectedId(null)
+      setSelectedPalletId(id)
+      if (p) goto([p.x, 9, p.z - 11], [p.x, (p.level ?? 0) + 0.5, p.z])
+    },
+    [data, goto, setSelectedId, setSelectedPalletId],
+  )
+
   const setView = useCallback(
     (v: CameraView) => {
       if (!data) return
@@ -148,6 +159,7 @@ export function useWarehouseController() {
     onSelectPallet,
     setHovered,
     focusPosition,
+    focusPallet,
     setView,
     zoom,
   }

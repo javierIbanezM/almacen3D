@@ -156,8 +156,11 @@ export function buildPlantLayout() {
     walls,
     partitions,
     zones,
+    centroMesas: { ...CUADRO }, // donde espera la persona que lleva las expediciones
     // Salida hacia lo que no se dibuja (miniload, consolidacion...): interior del bloque 1.
     externalDoor: { x: -12, z: CORRIDOR_Z + 18 },
+    // Puerta de personal entre los muelles M14 y M15: por ahi se van a casa y por ahi vuelven a entrar.
+    salida: { x: -0.8, z: -12 },
     externalDoor2: { x: 66, z: pz(270.75) + 1.5 },
     building: { x0, x1, z0: DOCK_WALL_Z, z1: zEnd },
     compound: { x0: x0 - 9, x1: x1 + 9, z0: -84, z1: zEnd + 4 },

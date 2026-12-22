@@ -113,7 +113,7 @@ export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
                 (SELECT TOP 1 muelleasign FROM dbo.muellesasignados WHERE idplanigrid=p.id ORDER BY fecharegistro DESC) AS muelleAsignado
          FROM dbo.logs l
          JOIN dbo.planigrid p ON p.id = TRY_CAST(l.referencia AS INT)
-         WHERE l.id > @since AND l.tiporeferencia='idplanigrid' AND p.almacen=@almacen
+         WHERE l.id > @since AND l.tiporeferencia='idplanigrid' AND p.almacen=@almacen AND ISNULL(p.eliminado, 0) = 0
          ORDER BY l.id;`,
       );
     const maxId = res.recordsets[0][0]?.maxId;
@@ -229,6 +229,20 @@ export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
    * arranca), aunque le sigan añadiendo bultos o le asignen muelle despues. Se descartan los que llevan
    * muchisimo sin salida (semanas/meses): son registros abandonados, no camiones reales ahi ahora.
    */
+  /** Cargas/descargas ELIMINADAS del Planificador despues de haber llegado: se quitan del visor. */
+  async function quitarEliminados() {
+    try {
+      const r = await pool
+        .request()
+        .input('almacen', sql.VarChar, almacen)
+        .query(`SELECT id FROM dbo.planigrid WHERE almacen=@almacen AND eliminado=1 AND fechallegada > DATEADD(HOUR, -48, GETDATE())`);
+      for (const row of r.recordset) onEvent?.({ kind: 'llegadaCancelada', idplanigrid: row.id });
+    } catch (err) {
+      onLog?.(`fallo buscando cargas eliminadas: ${err.message}`);
+    }
+  }
+  let eliminadosTimer = null;
+
   async function fetchArrivedNow() {
     const freshHours = Number(env.PLANIFICADOR_FRESH_HOURS ?? 12);
     const r = await pool
@@ -239,7 +253,7 @@ export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
         `SELECT p.id AS idplanigrid, p.[in-out] AS inOut,
                 (SELECT TOP 1 muelleasign FROM dbo.muellesasignados WHERE idplanigrid=p.id ORDER BY fecharegistro DESC) AS muelle
          FROM dbo.planigrid p
-         WHERE p.almacen=@almacen AND p.fechallegada IS NOT NULL AND p.fechasalida IS NULL
+         WHERE p.almacen=@almacen AND p.fechallegada IS NOT NULL AND p.fechasalida IS NULL AND ISNULL(p.eliminado, 0) = 0
            AND p.fechallegada > DATEADD(HOUR, -@freshHours, GETDATE())`,
       );
     const arrived = r.recordset.map((row) => ({
@@ -269,9 +283,11 @@ export function createPlanificadorWatcher(env, { onEvent, onLog } = {}) {
       lastId = r.recordset[0]?.maxId ?? 0; // arranca desde "ahora": no reproduce todo el historial
       for (const t of await fetchArrivedNow()) onEvent?.({ kind: 'yaLlegado', ...t });
       timer = setInterval(() => void poll(), pollMs);
+      eliminadosTimer = setInterval(() => void quitarEliminados(), 30_000);
     },
     stop() {
       if (timer) clearInterval(timer);
+      if (eliminadosTimer) clearInterval(eliminadosTimer);
       timer = null;
     },
   };

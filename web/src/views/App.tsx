@@ -82,6 +82,7 @@ export default function App() {
         onToggleStatus={c.toggleStatus}
         onZone={c.setZone}
         onPick={c.focusPosition}
+        onPickPallet={c.focusPallet}
         onMode={c.setMode}
       />
 

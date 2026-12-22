@@ -200,6 +200,18 @@ export function parsePreparacionStep(line, warehouse) {
   return hu && usuario ? { kind: 'preparacion', estado: m[1].toUpperCase(), hu, usuario } : null;
 }
 
+/**
+ * Trabajo en una mesa de consolidacion (p_wm_expConsolidar: ver, separar, unir y cerrar contenedores). No trae
+ * ubicacion ni MOVIMIENTO: el operario esta a pie en su mesa. Los pasos SELECT_ y de menu no cuentan.
+ */
+export function parseConsolidacionStep(line, warehouse) {
+  const m = /exec p_wm_expconsolidar @estado='([A-Z_]+)'/i.exec(line);
+  if (!m || /^(SELECT_|INICIO)/i.test(m[1])) return null;
+  if ((extractParam(line, 'almacen') ?? '').toUpperCase() !== String(warehouse).toUpperCase()) return null;
+  const usuario = extractParam(line, 'usuario') ?? null;
+  return usuario ? { kind: 'consolidacion', usuario, contenedor: (extractParam(line, 'identificador') ?? '').trim().toUpperCase() } : null;
+}
+
 const TRAEDOR_PROC = { p_wm_traedor: 'menu', p_wm_traedortraer: 'traer' };
 
 /** Un paso de una tarea de "Traer" (p_wm_traedorTraer, o su menu p_wm_traedor) del almacen vigilado, o null. */
@@ -322,6 +334,8 @@ export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTra
       if (rStep) onRecepcion?.(rStep);
       const pStep = parsePreparacionStep(line, warehouse);
       if (pStep) onRecepcion?.(pStep);
+      const cStep = parseConsolidacionStep(line, warehouse);
+      if (cStep) onRecepcion?.(cStep);
       const oStep = !step && !tStep && !rStep && parseOtroStep(line, warehouse);
       if (oStep) {
         otroStep(oStep);
@@ -387,6 +401,13 @@ export function createMovementWatcher(env, { onResolved, onTrilateralStep, onTra
   }
 
   return {
+    /**
+     * Fija el punto del log desde el que se escucha, SIN procesar nada: se llama antes de la barrida inicial del stock para
+     * que lo que ocurra mientras dura (segundos) no se pierda ni se mezcle con ella.
+     */
+    async prime() {
+      await tailer.readNewLines();
+    },
     start() {
       if (pollTimer) return;
       void checkLog();
