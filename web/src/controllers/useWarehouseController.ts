@@ -31,7 +31,14 @@ export function useWarehouseController() {
 
   const proposal = useOptimizer(mode === 'proposal')
 
-  const maxRot = useMemo(() => (data ? data.positions.reduce((m, p) => Math.max(m, p.rot), 1) : 1), [data?.positions.length])
+  const positions = data?.positions
+  const index = data?.index
+  const pallets = data?.entities.pallets
+  const lookup = useCallback((id: string) => {
+    const i = index?.get(id)
+    return i === undefined ? null : positions?.[i] ?? null
+  }, [index, positions])
+  const maxRot = useMemo(() => (positions ? positions.reduce((m, p) => Math.max(m, p.rot), 1) : 1), [positions])
   const colorCtx = useMemo<ColorContext>(() => ({ mode, maxRot, proposed: proposal?.proposed ?? null }), [mode, maxRot, proposal])
 
   const filter = useCallback(
@@ -51,20 +58,18 @@ export function useWarehouseController() {
     if (id) setSelectedIdState(null)
   }, [])
 
-  const selected = useMemo(
-    () => (data && selectedId ? (data.positions.find((p) => p.id === selectedId) ?? null) : null),
-    [data, selectedId],
-  )
+  const selected = selectedId ? lookup(selectedId) : null
   const selectedPallet = useMemo(
-    () => (data && selectedPalletId ? (data.entities.pallets.find((p) => p.id === selectedPalletId) ?? null) : null),
-    [data, selectedPalletId],
+    () => selectedPalletId ? pallets?.find((p) => p.id === selectedPalletId) ?? null : null,
+    [pallets, selectedPalletId],
   )
+  const rack = selected?.rack
   const rackPositions = useMemo(
-    () => (data && selected ? data.positions.filter((p) => p.rack === selected.rack) : []),
-    [data, selected?.rack],
+    () => positions && rack !== undefined ? positions.filter((p) => p.rack === rack) : [],
+    [positions, rack],
   )
-  const zones = useMemo(() => (data ? [...new Set(data.positions.map((p) => p.zone))].sort() : []), [data?.positions.length]) // eslint-disable-line react-hooks/exhaustive-deps
-  const dockIds = useMemo(() => (data ? data.layout.docks.map((d) => d.id) : []), [data])
+  const zones = useMemo(() => (data ? [...new Set(data.positions.map((p) => p.zone))].sort() : []), [index]) // eslint-disable-line react-hooks/exhaustive-deps
+  const dockIds = useMemo(() => (data ? data.layout.docks.map((d) => d.id) : []), [data?.layout])
 
   const toggleStatus = useCallback((s: Status) => {
     setActiveStatuses((prev) => {
@@ -81,24 +86,24 @@ export function useWarehouseController() {
 
   const focusPosition = useCallback(
     (id: string) => {
-      const p = data?.positions.find((x) => x.id === id)
+      const p = lookup(id)
       setSelectedId(id)
       if (!p) return
       const [x, y, z] = slotPosition(p)
       goto([aisleX(p.aisle), y + 1.2, z - 6], [x, y, z])
     },
-    [data, goto],
+    [lookup, goto],
   )
 
   /** Palet de playa, cabecera o agencia elegido en el buscador: abre su ficha y lleva la camara hasta el. */
   const focusPallet = useCallback(
     (id: string) => {
-      const p = data?.entities.pallets.find((x) => x.id === id)
+      const p = pallets?.find((x) => x.id === id)
       setSelectedId(null)
       setSelectedPalletId(id)
       if (p) goto([p.x, 9, p.z - 11], [p.x, (p.level ?? 0) + 0.5, p.z])
     },
-    [data, goto, setSelectedId, setSelectedPalletId],
+    [pallets, goto, setSelectedId, setSelectedPalletId],
   )
 
   const setView = useCallback(

@@ -664,14 +664,14 @@ export function createDemoSource({ aisles, bays, levels }) {
     nav,
     async init() {},
     getPositions: () => positions,
-    getEntities: () => ({
+    getEntities: (mobileOnly = false) => ({
       workers: workers.map((w) => ({ id: w.id, name: w.name, role: w.role, x: round(w.x), z: round(w.z), heading: round(w.heading), action: w.action, carrying: w.carrying, fork: round(forkOf(w)), lateral: lateralOf(w) })),
       trucks: trucks.map((t) => ({
         id: t.id, plate: t.plate, kind: t.kind, dock: t.dock, stall: t.stall, x: round(t.x), z: round(t.z),
         rot: round(t.heading + Math.PI), state: t.state, capacity: t.capacity, loaded: t.kind === 'carga' ? t.inside.size : t.capacity - t.inside.size,
         remaining: t.kind === 'descarga' ? t.inside.size : t.capacity - t.inside.size, inside: [...t.inside], time: round(t.time),
       })),
-      pallets: [...pallets.values()].filter((p) => !p.hidden).map((p) => ({ id: p.id, kind: palletKind(p), where: p.where, slot: p.slot, x: round(p.x), z: round(p.z), label: p.label, alta: p.alta, sku: p.item?.sku ?? null, desc: p.item?.desc ?? null, client: p.item?.client ?? null, qty: p.qty ?? 0, lot: p.lot ?? null })),
+      pallets: mobileOnly ? undefined : [...pallets.values()].filter((p) => !p.hidden).map((p) => ({ id: p.id, kind: palletKind(p), where: p.where, slot: p.slot, x: round(p.x), z: round(p.z), label: p.label, alta: p.alta, sku: p.item?.sku ?? null, desc: p.item?.desc ?? null, client: p.item?.client ?? null, qty: p.qty ?? 0, lot: p.lot ?? null })),
     }),
     getOps: () => ({
       trucksDocked: trucks.filter((t) => t.state === 'docked').length,

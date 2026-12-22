@@ -388,10 +388,10 @@ export function createEventSource({ aisles, bays, levels, file }) {
     nav,
     async init() {},
     getPositions: () => positions,
-    getEntities: () => ({
+    getEntities: (mobileOnly = false) => ({
       workers: workers.map((w) => ({ id: w.id, name: w.name, role: w.role, x: round(w.x), z: round(w.z), heading: round(w.heading), action: w.action, carrying: w.carrying, fork: round(forkOf(w)), lateral: lateralOf(w) })),
       trucks: [],
-      pallets: [...pallets.values()].filter((p) => !p.hidden).map((p) => ({
+      pallets: mobileOnly ? undefined : [...pallets.values()].filter((p) => !p.hidden).map((p) => ({
         id: p.id,
         kind: p.loc === 'playa' ? (playaById.get(p.where).kind === 'recepcion' ? 'rec' : 'des') : p.loc === 'dock' ? 'des' : p.where.endsWith('D') ? 'in' : 'out',
         where: p.where,

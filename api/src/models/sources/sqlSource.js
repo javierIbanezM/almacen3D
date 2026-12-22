@@ -1,3 +1,5 @@
+import { createStockReader } from './stockReader.js';
+import { reusePallets } from '../palletSnapshot.js';
 import { classifyAbc, distanceToDock, rackNumber, zoneFor } from '../domain.js';
 import { createTaskEngine, mkWorker } from '../taskEngine.js';
 import {
@@ -61,13 +63,6 @@ const WORK = 1.6; // segundos de coger o dejar un palet
  * Los niveles 2 y 3 tampoco existen en ninguna cara: de la 1 se pasa directamente a la 4 (mismo tratamiento
  * que las bahias que faltan: ni se generan como huecos libres ni se aceptan si llegan en un dato real).
  */
-// Solo las ubicaciones que modela el visor (estanterias 602/603, cabeceras CAB2/CAB3, playas de los bloques 1-3):
-// la tabla entera son ~50.000 filas y de ellas solo ~16.000 son de aqui (medido el 30-nov-2026: 1,9 s -> 0,4 s).
-const STOCK_WHERE = `WHERE ubicacion LIKE '60[23]%' OR ubicacion LIKE 'CAB[23]%' OR ubicacion LIKE '[SE][123]%' OR ubicacion LIKE 'MC%' OR ubicacion LIKE 'BUF MC%' OR ubicacion LIKE '[MRV]COL%' OR ubicacion LIKE 'COL0%' OR ubicacion IN (${EXPEDICIONES.map((e) => `'${e}'`).join(', ')}) OR ubicacion LIKE 'VIOKOX%'`;
-const SELECT_STOCK = `SELECT referencia, propietario, hu, ubicacion, cantidad, lote, albaran FROM dbo.stockSGADet ${STOCK_WHERE}`;
-// "Huella" del stock en una sola fila (~0,1 s): si no cambia, no hace falta descargar la tabla.
-const STOCK_CHECKSUM = `SELECT COUNT(*) AS n, CHECKSUM_AGG(BINARY_CHECKSUM(hu, ubicacion, cantidad, lote, referencia, propietario)) AS h FROM dbo.stockSGADet ${STOCK_WHERE}`;
-const FULL_READ_MS = 120_000;
 
 // Una entrada por bloque de estanterias: el bloque 2 son los pasillos 0-9 y el bloque 3 los 10-19 (misma estructura).
 const BLOCKS = [
@@ -221,7 +216,6 @@ export function createSqlSource(env) {
   }
   let occupiedIds = new Set();
   let entities = { workers: [], trucks: [], pallets: [] };
-  let palletsFirma = null;
 
   // --- calor por referencia: HU de esa referencia BAJADOS de estanteria a cabecera en los ultimos ROTACION_DIAS ---
   // Las bajadas salen del log de LUX (ver bajadas.js): el historico se lee una vez (va por la red, cientos de MB) y se
@@ -237,6 +231,7 @@ export function createSqlSource(env) {
   let huReferencia = new Map(); // hu -> referencia, del ultimo stock leido
   let rotByRef = new Map(); // referencia -> HU bajados en el periodo
   let abcByRef = new Map();
+  let rotationVersion = 0;
   const rotationChanged = new Set(); // posiciones cuya rotacion cambio sin cambiar el stock: van en el siguiente update
   const rotationOf = (ref) => ({ ref: ref ?? null, rot: (ref && rotByRef.get(ref)) || 0, abc: ref ? (abcByRef.get(ref) ?? 'C') : null });
 
@@ -245,20 +240,17 @@ export function createSqlSource(env) {
   // de que referencia era un HU cuando desaparece del stock, asi que lo recuerda el visor (ver loadHuReferencias).
   const huRefConocidas = new Map();
 
-  // Foto de TODO el stock (no solo las zonas que dibuja el visor): donde esta cada HU y su albaran/pedido. Sirve para
+  // Foto de las ubicaciones de TODO el stock, incluidas las zonas fuera del visor.
   // saber de donde sale un movimiento aunque el palet este en una zona no dibujada (RECEPCION_BLOQUE_1, miniload...).
   const huUbicTodo = new Map();
-  const huAlbaranTodo = new Map();
   const ubicacionDe = (hu) => huUbicacion.get(hu) ?? huUbicTodo.get(hu);
   async function loadHuReferencias() {
-    const r = await pool.request().query(`SELECT hu, referencia, ubicacion, albaran FROM dbo.stockSGADet WHERE hu IS NOT NULL`);
+    const r = await pool.request().query(`SELECT hu, referencia, ubicacion FROM dbo.stockSGADet WHERE hu IS NOT NULL`);
     huUbicTodo.clear();
-    huAlbaranTodo.clear();
     for (const row of r.recordset) {
       const hu = String(row.hu).trim();
       if (row.referencia != null) huRefConocidas.set(hu, String(row.referencia));
       if (row.ubicacion != null) huUbicTodo.set(hu, String(row.ubicacion).trim().toUpperCase());
-      if (row.albaran != null && String(row.albaran).trim()) huAlbaranTodo.set(hu, String(row.albaran).trim());
     }
     return r.recordset.length;
   }
@@ -288,6 +280,7 @@ export function createSqlSource(env) {
       if (p.rot === next.rot && p.abc === next.abc) continue;
       Object.assign(p, next);
       rotationChanged.add(p);
+      rotationVersion++;
     }
     bajadasDirty = false;
     lastRotationAt = Date.now();
@@ -345,11 +338,7 @@ export function createSqlSource(env) {
   }
   let ops = {};
 
-  // Ultimas filas leidas de stockSGADet y su "huella" (ver STOCK_CHECKSUM): si la huella no cambia, no se vuelve
-  // a descargar la tabla, pero se reprocesan estas filas (los NPC pueden haber cambiado que palets se ocultan).
-  let stockRows = [];
-  let stockChecksum = null;
-  let lastFullRead = 0;
+  const readStock = createStockReader({ trace: env.STOCK_METRICS === '1' });
   // Donde esta cada HU segun el stock, y de donde vino si acaba de cambiar de sitio: el "Traer" del log de LUX
   // solo da el palet escaneado, no su ubicacion (ver handleTraedorMove).
   let huUbicacion = new Map();
@@ -419,16 +408,7 @@ export function createSqlSource(env) {
   let leido = null; // { rows, cab, playa }
 
   async function refresh() {
-    const ck = (await pool.request().query(STOCK_CHECKSUM)).recordset[0];
-    const huella = `${ck?.n}:${ck?.h}`;
-    // CHECKSUM_AGG puede, muy rara vez, dar la misma huella para dos estados distintos: se relee entera igualmente
-    // cada FULL_READ_MS para no quedarse con un dato viejo indefinidamente.
-    if (huella !== stockChecksum || Date.now() - lastFullRead > FULL_READ_MS) {
-      stockRows = (await pool.request().query(SELECT_STOCK)).recordset;
-      stockChecksum = huella;
-      lastFullRead = Date.now();
-    }
-    const rows = stockRows;
+    const rows = await readStock(pool);
     const nuevas = leido?.rows !== rows;
     const newOcc = new Map(); // id -> datos
     const cabAll = [];
@@ -561,9 +541,7 @@ export function createSqlSource(env) {
     const countBy = (kind) => pallets.filter((p) => p.kind === kind).length;
     // Si los palets son los mismos que en el sondeo anterior se reutiliza la MISMA lista: asi el stream sabe que no
     // tiene que volver a mandarlos (ver streamController) y el navegador no los redibuja.
-    const firma = pallets.map((p) => `${p.id}:${p.sku}:${p.kind}`).join('|');
-    entities = { workers: [], trucks: [], pallets: firma === palletsFirma ? entities.pallets : pallets };
-    palletsFirma = firma;
+    entities = { workers: [], trucks: [], pallets: reusePallets(entities.pallets, pallets) };
     ops = {
       trucksDocked: 0,
       trucksWaiting: 0,
@@ -1740,6 +1718,7 @@ export function createSqlSource(env) {
         stepRealTrucks(ANIM_STEP_S);
       }, ANIM_STEP_S * 1000);
     },
+    get rotationVersion() { return rotationVersion; },
     getPositions: () => positions,
     getEntities: () => ({
       // Transpaletas y operarios de muelle (role 'liveMove'): uno que aun no ha trabajado no se ve (no hay operarios

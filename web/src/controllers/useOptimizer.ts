@@ -7,20 +7,33 @@ export function useOptimizer(active: boolean): Proposal | null {
 
   useEffect(() => {
     if (!active) return
-    let cancelled = false
+    const controller = new AbortController()
+    let tag: string | null = null
+    let timer: ReturnType<typeof setTimeout>
     const load = async () => {
       try {
-        const res = await fetch('/api/optimizer')
-        if (res.ok && !cancelled) setProposal(await res.json())
+        const res = await fetch('/api/optimizer', {
+          signal: controller.signal,
+          cache: 'no-store',
+          headers: tag ? { 'If-None-Match': tag } : {},
+        })
+        if (res.ok) {
+          const value = await res.json()
+          if (!controller.signal.aborted) {
+            tag = res.headers.get('etag')
+            setProposal(value)
+          }
+        }
       } catch {
-        /* se reintenta en el siguiente ciclo */
+        // Mantener la última propuesta durante una desconexión.
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(load, 15000)
       }
     }
     void load()
-    const id = setInterval(load, 15000)
     return () => {
-      cancelled = true
-      clearInterval(id)
+      controller.abort()
+      clearTimeout(timer)
     }
   }, [active])
 

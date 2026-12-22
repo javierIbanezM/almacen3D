@@ -1,6 +1,7 @@
 /** VISTA (API): serializa el modelo a las respuestas JSON y eventos SSE que consume el visor. */
 
 export const renderState = (model) => ({
+  cursor: model.cursor,
   mode: model.mode,
   layout: model.layout,
   positions: model.positions(),
@@ -20,7 +21,7 @@ export const renderUpdate = (model, changed) => ({
  * por segundo multiplicaba el tamaño de cada mensaje y obligaba al navegador a redibujarlos sin motivo.
  */
 export const renderEntitiesTick = (model) => {
-  const { workers, trucks } = model.entities();
+  const { workers, trucks } = model.entities(true);
   return { entities: { workers, trucks } };
 };
 

@@ -168,6 +168,7 @@ export interface Kpis {
 }
 
 export interface WarehouseState {
+  cursor?: string
   mode: string
   layout: Layout
   positions: Pos[]
@@ -176,9 +177,10 @@ export interface WarehouseState {
 }
 
 export interface UpdateEvent {
+  before?: string
   changed: Pos[]
   /** `pallets` solo viene si han cambiado desde el evento anterior. */
-  entities: Omit<Entities, 'pallets'> & Partial<Pick<Entities, 'pallets'>>
+  entities: Partial<Entities>
   kpis: Kpis
 }
 

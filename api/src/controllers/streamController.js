@@ -11,7 +11,20 @@ const ENTITIES_TICK_MS = 250;
  * navegador aunque la base de datos no se pueda consultar mas de 1 vez por segundo.
  */
 export function createStreamController(model, pollMs) {
-  const clients = new Set();
+  const clients = new Map();
+  // Solo el visor con cursor usa el formato compacto. Los clientes anteriores conservan update completo.
+  const history = [];
+  let bytes = 0;
+  function send(res, message, mobile = false) {
+    if (res.destroyed || res.writableEnded) return clients.delete(res);
+    if (mobile && res.writableNeedDrain) return;
+    if (res.writableLength > 2 * 1024 * 1024) {
+      clients.delete(res);
+      res.destroy(); // EventSource reanudará desde el último evento confirmado.
+      return;
+    }
+    res.write(message);
+  }
   let polling = false;
   let timer = null;
   let entitiesTimer = null;
@@ -27,7 +40,16 @@ export function createStreamController(model, pollMs) {
       res.flushHeaders();
       res.write('retry: 3000\n\n');
       if (clients.size === 0) lastOkAt = Date.now(); // sin nadie mirando no se sondea: no cuenta como fallo
-      clients.add(res);
+      const cursor = req.headers['last-event-id'] || req.query.cursor;
+      if (cursor && cursor !== model.cursor) {
+        const first = history.findIndex((entry) => entry.before === cursor);
+        if (first < 0 || history.at(-1)?.after !== model.cursor) {
+          res.end(renderSse('resync', {}));
+          return;
+        }
+        for (let i = first; i < history.length; i++) send(res, history[i].message);
+      }
+      if (!res.destroyed) clients.set(res, Boolean(cursor));
       req.on('close', () => clients.delete(res));
     },
 
@@ -37,6 +59,7 @@ export function createStreamController(model, pollMs) {
       if (clients.size === 0) return;
       polling = true;
       try {
+        const before = model.cursor;
         const changed = await model.refresh();
         const upd = renderUpdate(model, changed);
         if (upd.entities.pallets === lastPallets) {
@@ -45,9 +68,18 @@ export function createStreamController(model, pollMs) {
         } else {
           lastPallets = upd.entities.pallets;
         }
-        const msg = renderSse('update', upd);
+        const after = model.cursor;
+        const entities = { pallets: upd.entities.pallets };
+        const message = 'id: ' + after + '\n' + renderSse('update', { ...upd, entities, before });
+        const size = Buffer.byteLength(message);
+        history.push({ before, after, message, size });
+        bytes += size;
+        while (history.length > 64 || bytes > 4 * 1024 * 1024) bytes -= history.shift().size;
         lastOkAt = Date.now();
-        for (const c of clients) c.write(msg);
+        let full;
+        for (const [res, compact] of clients) {
+          send(res, compact ? message : (full ??= renderSse('update', upd)));
+        }
       } catch (err) {
         console.error('[stream] error:', err.message);
       } finally {
@@ -58,7 +90,7 @@ export function createStreamController(model, pollMs) {
     entitiesTick() {
       if (clients.size === 0) return;
       const msg = renderSse('entities', { ...renderEntitiesTick(model), stale: Date.now() - lastOkAt > STALE_MS });
-      for (const c of clients) c.write(msg);
+      for (const res of clients.keys()) send(res, msg, true);
     },
 
     start() {

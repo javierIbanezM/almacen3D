@@ -33,6 +33,7 @@ export default function App() {
         <Scene
           layout={data.layout}
           positions={data.positions}
+          delta={data.delta}
           entities={data.entities}
           filter={c.filter}
           colorCtx={c.colorCtx}

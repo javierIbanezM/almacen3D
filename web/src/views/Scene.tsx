@@ -13,7 +13,10 @@ import { AisleZones, Front, Pallets, dockOpsKey } from './Entities'
 import { TruckModel, WorkerModel } from './Vehicles'
 import { Environment } from './Environment'
 
+type PositionDelta = { base: Pos[]; indices: number[] }
+
 interface SceneProps {
+  delta?: PositionDelta
   layout: Layout
   positions: Pos[]
   entities: Entities
@@ -110,6 +113,7 @@ function Racks({ layout }: { layout: Layout }) {
 }
 
 interface BoxesProps {
+  delta?: PositionDelta
   positions: Pos[]
   filter: (p: Pos) => boolean
   colorCtx: ColorContext
@@ -142,7 +146,7 @@ interface RackIndex {
   maxLevel: number
 }
 
-function Boxes({ positions, filter, colorCtx, lightEmpty, onSelect, onHover }: BoxesProps) {
+function Boxes({ delta, positions, filter, colorCtx, lightEmpty, onSelect, onHover }: BoxesProps) {
   const cartons = useMemo(makeCartonTexture, [])
   const loads = useRef<THREE.InstancedMesh>(null)
   const bases = useRef<THREE.InstancedMesh>(null)
@@ -190,17 +194,35 @@ function Boxes({ positions, filter, colorCtx, lightEmpty, onSelect, onHover }: B
       visible.current[i] = color ? 1 : 0
     }
 
-    if (same && prev) {
-      for (let i = 0; i < positions.length; i++) if (positions[i] !== prev.prev[i]) apply(i)
+    // Si React ha agrupado varios eventos, el último delta no cubre todos los cambios.
+    const sparse = same && prev && delta && delta.base === prev.prev && delta.indices.length <= 256
+    const attributes = () => [lm.instanceMatrix, bm.instanceMatrix, ...(lm.instanceColor ? [lm.instanceColor] : [])]
+    if (sparse) {
+      for (const i of delta.indices) {
+        apply(i)
+        for (const attr of attributes()) {
+          // Una pestaña en segundo plano puede recibir muchos cambios sin dibujar.
+          if (attr.updateRanges[0]?.count === attr.array.length) continue
+          if (attr.updateRanges.length >= 256) {
+            attr.clearUpdateRanges()
+            attr.addUpdateRange(0, attr.array.length)
+          } else attr.addUpdateRange(i * attr.itemSize, attr.itemSize)
+        }
+      }
     } else {
       for (let i = 0; i < positions.length; i++) apply(i)
       lm.computeBoundingSphere()
+      // Conservar la subida completa aunque llegue otro delta antes del siguiente fotograma.
+      for (const attr of attributes()) {
+        attr.clearUpdateRanges()
+        attr.addUpdateRange(0, attr.array.length)
+      }
     }
     last.current = { filter, colorCtx, lightEmpty, prev: positions }
     lm.instanceMatrix.needsUpdate = true
     bm.instanceMatrix.needsUpdate = true
     if (lm.instanceColor) lm.instanceColor.needsUpdate = true
-  }, [positions, filter, colorCtx, lightEmpty])
+  }, [positions, delta, filter, colorCtx, lightEmpty])
 
   const posRef = useRef(positions)
   posRef.current = positions
@@ -355,7 +377,7 @@ export function Scene(props: SceneProps) {
       <Environment layout={layout} />
       <RacksMemo layout={layout} />
       <Front layout={layout} pallets={entities.pallets} dockOps={dockOpsKey(entities.trucks)} />
-      <BoxesMemo positions={positions} filter={filter} colorCtx={colorCtx} lightEmpty={lightEmpty} onSelect={onSelect} onHover={onHover} />
+      <BoxesMemo delta={props.delta} positions={positions} filter={filter} colorCtx={colorCtx} lightEmpty={lightEmpty} onSelect={onSelect} onHover={onHover} />
       <AisleZones layout={layout} />
       <Pallets pallets={entities.pallets} onSelect={onSelectPallet} />
       {entities.trucks.map((t) => (

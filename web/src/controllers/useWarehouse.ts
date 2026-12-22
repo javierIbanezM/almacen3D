@@ -6,6 +6,8 @@ export interface WarehouseData {
   mode: string
   layout: Layout
   positions: Pos[]
+  index: Map<string, number>
+  delta?: { base: Pos[]; indices: number[] }
   entities: Entities
   kpis: Kpis
 }
@@ -17,7 +19,6 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
   // `stale`: el API esta vivo pero NO consigue datos nuevos de la base de datos (los NPC se mueven, pero el stock no esta al dia).
   const [stale, setStale] = useState(false)
   const [lastUpdateAt, setLastUpdateAt] = useState(() => Date.now())
-  const indexRef = useRef<Map<string, number>>(new Map())
   const lastMsg = useRef(0)
   const ema = useRef(0.25)
 
@@ -46,11 +47,14 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const state: WarehouseState = await res.json()
         if (cancelled) return
-        indexRef.current = new Map(state.positions.map((p, i) => [p.id, i]))
-        setData(state)
+        const index = new Map(state.positions.map((p, i) => [p.id, i]))
+        setData({ ...state, index })
         setError(null)
 
-        source = new EventSource('/api/stream')
+        let cursor = state.cursor
+        const query = state.cursor ? '?cursor=' + encodeURIComponent(state.cursor) : ''
+        source = new EventSource('/api/stream' + query)
+        source.addEventListener('resync', reconnect)
         source.onopen = () => setConnected(true)
         source.onerror = () => {
           setConnected(false)
@@ -59,19 +63,26 @@ export function useWarehouse(): { data: WarehouseData | null; connected: boolean
         lastData = Date.now()
         source.addEventListener('update', (ev) => {
           const upd: UpdateEvent = JSON.parse((ev as MessageEvent).data)
+          if (upd.before && upd.before !== cursor) return reconnect()
+          cursor = (ev as MessageEvent).lastEventId
           setLastUpdateAt(Date.now())
           setData((prev) => {
             if (!prev) return prev
             let positions = prev.positions
+            let delta = prev.delta
             if (upd.changed.length > 0) {
+              delta = { base: positions, indices: [] }
               positions = prev.positions.slice()
               for (const c of upd.changed) {
-                const i = indexRef.current.get(c.id)
-                if (i !== undefined) positions[i] = c
+                const i = index.get(c.id)
+                if (i !== undefined) {
+                  positions[i] = c
+                  delta.indices.push(i)
+                }
               }
             }
             // Sin `pallets` en el evento = no han cambiado desde el anterior: se conservan los que ya habia.
-            return { ...prev, positions, entities: { ...prev.entities, ...upd.entities }, kpis: upd.kpis }
+            return { ...prev, positions, delta, entities: { ...prev.entities, ...upd.entities }, kpis: upd.kpis }
           })
         })
 
